@@ -113,7 +113,7 @@ export async function listSubfolders(rootUri: string): Promise<SubfolderEntry[]>
       // Not a folder - some other file type, skip.
     }
   }
-  return folders;
+  return folders.sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }));
 }
 
 /**
@@ -135,12 +135,17 @@ export async function listSubfolders(rootUri: string): Promise<SubfolderEntry[]>
 export async function scanFolderForImages(
   rootUri: string,
   onProgress?: (progress: ScanProgress) => void,
-  includeSubfolderUris?: Set<string> | null
+  includeSubfolderUris?: Set<string> | null,
+  onUnreadable?: (path: string) => void
 ): Promise<ImageFile[]> {
+  if (getDisplayName(rootUri) === SET_ASIDE_FOLDER_NAME) return [];
   const images: ImageFile[] = [];
   let scannedFolders = 0;
+  const visited = new Set<string>();
 
   async function walk(dirUri: string, entries: string[]): Promise<void> {
+    if (visited.has(dirUri)) return;
+    visited.add(dirUri);
     scannedFolders += 1;
     onProgress?.({ foundImages: images.length, scannedFolders });
 
@@ -148,49 +153,30 @@ export async function scanFolderForImages(
       const name = getDisplayName(entryUri);
       if (isImageName(name)) {
         images.push({ uri: entryUri, name, folderPath: getFolderPath(entryUri) });
-        onProgress?.({ foundImages: images.length, scannedFolders });
+        if (images.length % 50 === 0) onProgress?.({ foundImages: images.length, scannedFolders });
         continue;
       }
       // Never re-scan the app's own "De côté" folder - photos set aside in a
       // previous analysis would otherwise keep reappearing as "new" duplicates.
       if (name === SET_ASIDE_FOLDER_NAME) continue;
+      if (dirUri === rootUri && includeSubfolderUris && !includeSubfolderUris.has(entryUri)) continue;
 
       // Not a recognizable image name: could be a sub-folder, could be some
       // other file type. Try to list it; only folders will succeed.
+      let subEntries;
       try {
-        const subEntries = await StorageAccessFramework.readDirectoryAsync(entryUri);
-        await walk(entryUri, subEntries);
+        subEntries = await StorageAccessFramework.readDirectoryAsync(entryUri);
       } catch {
-        // Not a folder we can read - skip it (unsupported file type).
+        if (includeSubfolderUris?.has(entryUri)) onUnreadable?.(name);
+        continue;
       }
+      await walk(entryUri, subEntries);
     }
   }
 
   const rootEntries = await StorageAccessFramework.readDirectoryAsync(rootUri);
 
-  if (!includeSubfolderUris) {
-    await walk(rootUri, rootEntries);
-    return images;
-  }
-
-  // Filtered pass: only recurse into the chosen top-level sub-folders, but
-  // still pick up any loose image sitting directly at the root.
-  scannedFolders += 1;
+  await walk(rootUri, rootEntries);
   onProgress?.({ foundImages: images.length, scannedFolders });
-  for (const entryUri of rootEntries) {
-    const name = getDisplayName(entryUri);
-    if (isImageName(name)) {
-      images.push({ uri: entryUri, name, folderPath: getFolderPath(entryUri) });
-      onProgress?.({ foundImages: images.length, scannedFolders });
-      continue;
-    }
-    if (!includeSubfolderUris.has(entryUri)) continue;
-    try {
-      const subEntries = await StorageAccessFramework.readDirectoryAsync(entryUri);
-      await walk(entryUri, subEntries);
-    } catch {
-      // Not a folder we can read - skip it.
-    }
-  }
   return images;
 }

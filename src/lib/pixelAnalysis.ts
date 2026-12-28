@@ -13,18 +13,20 @@ import { decode } from 'fast-png';
  */
 
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_VALUES = new Int16Array(128).fill(-1);
+for (let i = 0; i < BASE64_CHARS.length; i++) BASE64_VALUES[BASE64_CHARS.charCodeAt(i)] = i;
 
 /** No `atob`/Buffer assumed available - written out so this has zero platform dependency. */
 export function base64ToUint8Array(base64: string): Uint8Array {
-  const clean = base64.replace(/[^A-Za-z0-9+/]/g, '');
-  const byteLength = Math.floor((clean.length * 6) / 8);
-  const bytes = new Uint8Array(byteLength);
+  const bytes = new Uint8Array(Math.floor((base64.length * 6) / 8));
   let bitBuffer = 0;
   let bitCount = 0;
   let byteIndex = 0;
-  for (let i = 0; i < clean.length; i++) {
-    const value = BASE64_CHARS.indexOf(clean[i]);
-    if (value === -1) continue;
+  for (let i = 0; i < base64.length; i++) {
+    const code = base64.charCodeAt(i);
+    if (code >= 128) continue;
+    const value = BASE64_VALUES[code];
+    if (value < 0) continue;
     bitBuffer = (bitBuffer << 6) | value;
     bitCount += 6;
     if (bitCount >= 8) {
@@ -32,7 +34,7 @@ export function base64ToUint8Array(base64: string): Uint8Array {
       bytes[byteIndex++] = (bitBuffer >> bitCount) & 0xff;
     }
   }
-  return bytes;
+  return bytes.subarray(0, byteIndex);
 }
 
 export type DecodedImage = {
@@ -139,6 +141,18 @@ export function computeHashBits(hashGray: Float64Array): string {
   return bits;
 }
 
+// Flat areas produce unstable dHash bits after JPEG compression. Keep the
+// actual local brightness too, so near-ties don't hide a resized copy.
+export function brightnessSignature(image: DecodedImage): string {
+  const grid = downsampleGrayscale(image, 8, 8);
+  let signature = '';
+  for (const value of grid) {
+    const v = Math.round(value);
+    signature += HEX[v >> 4] + HEX[v & 15];
+  }
+  return signature;
+}
+
 /**
  * Variance of the Laplacian restricted to a sub-rectangle - same blur-
  * detection math as before, optionally zoomed into a detected face's box.
@@ -152,10 +166,10 @@ export function computeSharpnessInRegion(
   rh: number
 ): number {
   const { width, height, gray } = image;
-  let x0 = Math.max(1, rx);
-  let y0 = Math.max(1, ry);
-  let x1 = Math.min(width - 2, rx + rw);
-  let y1 = Math.min(height - 2, ry + rh);
+  let x0 = Math.max(1, Math.ceil(rx) + 1);
+  let y0 = Math.max(1, Math.ceil(ry) + 1);
+  let x1 = Math.min(width - 2, Math.floor(rx + rw) - 2);
+  let y1 = Math.min(height - 2, Math.floor(ry + rh) - 2);
   if (x1 <= x0 || y1 <= y0) {
     x0 = 1;
     y0 = 1;
@@ -163,26 +177,38 @@ export function computeSharpnessInRegion(
     y1 = height - 2;
   }
 
-  function g(px: number, py: number): number {
-    return gray[py * width + px];
-  }
-
-  let mean = 0;
+  let sum = 0;
+  let squares = 0;
   let count = 0;
-  const lap: number[] = [];
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
-      const value = g(x - 1, y) + g(x + 1, y) + g(x, y - 1) + g(x, y + 1) - 4 * g(x, y);
-      lap.push(value);
-      mean += value;
+      const i = y * width + x;
+      const value = gray[i - 1] + gray[i + 1] + gray[i - width] + gray[i + width] - 4 * gray[i];
+      sum += value;
+      squares += value * value;
       count++;
     }
   }
-  mean /= count;
-  let variance = 0;
-  for (const value of lap) {
-    const d = value - mean;
-    variance += d * d;
-  }
-  return variance / count;
+  return count ? Math.max(0, squares / count - (sum / count) ** 2) : 0;
+}
+
+export type FaceRegion = { x: number; y: number; w: number; h: number };
+
+export function measureSharpness(image: DecodedImage, regions: FaceRegion[]) {
+  // Measure each face separately, inside its box. A detailed background
+  // between two people should never compensate for an out-of-focus face.
+  const scores = regions
+    .filter(({ x, y, w, h }) =>
+      w >= 12 && h >= 12 && x >= 0 && y >= 0 && x + w <= image.width && y + h <= image.height
+    )
+    .map(({ x, y, w, h }) =>
+      computeSharpnessInRegion(image, x + w * 0.15, y + h * 0.15, w * 0.7, h * 0.65)
+    );
+  return {
+    facesFound: scores.length > 0,
+    faceCount: scores.length,
+    sharpness: scores.length
+      ? Math.min(...scores)
+      : computeSharpnessInRegion(image, 0, 0, image.width, image.height),
+  };
 }

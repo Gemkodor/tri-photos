@@ -4,6 +4,8 @@ import { SORT_PART_ORDER, SORT_PARTS, type SortMode } from '../lib/duplicateGrou
 import { colors } from '../theme';
 
 type Props = {
+  resumeLabel: string | null;
+  onResume: () => void;
   hasLastFolder: boolean;
   trashCount: number;
   trashReminder: string | null;
@@ -13,6 +15,8 @@ type Props = {
 };
 
 export default function HomeScreen({
+  resumeLabel,
+  onResume,
   hasLastFolder,
   trashCount,
   trashReminder,
@@ -25,10 +29,16 @@ export default function HomeScreen({
       <View style={styles.hero}>
         <Text style={styles.title}>Tri Photos</Text>
         <Text style={styles.subtitle}>
-          Ton assistant de tri, en deux parties indépendantes. Choisis celle par laquelle
-          commencer.
+          Compare plusieurs mois, trie tes séries ou prépare ton album.
         </Text>
       </View>
+
+      {resumeLabel && (
+        <Pressable style={styles.resume} onPress={onResume}>
+          <Text style={styles.stepLinkText}>Reprendre le tri en cours</Text>
+          <Text style={styles.resumeFolder} numberOfLines={2} ellipsizeMode="head">{resumeLabel}</Text>
+        </Pressable>
+      )}
 
       {SORT_PART_ORDER.map((part, index) => {
         const info = SORT_PARTS[part];
@@ -86,6 +96,19 @@ const styles = StyleSheet.create({
   },
   hero: {
     marginBottom: 24,
+  },
+  resume: {
+    marginBottom: 16,
+    padding: 14,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.primary,
+    backgroundColor: colors.card,
+  },
+  resumeFolder: {
+    marginTop: 4,
+    fontSize: 14,
+    color: colors.text,
   },
   title: {
     fontSize: 32,

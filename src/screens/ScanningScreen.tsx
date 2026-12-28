@@ -8,6 +8,7 @@ export type ScanStatus = {
   phase: 'listing' | 'hashing';
   foundImages: number;
   hashedCount: number;
+  folderPath?: string;
   /** The photo currently being looked at, shown as a live preview so there's
    *  something to watch during a long analysis. */
   currentPhotoUri?: string | null;
@@ -49,6 +50,11 @@ export default function ScanningScreen({ status }: { status: ScanStatus }) {
               status.foundImages > 1 ? 's' : ''
             } pour l'instant…`}
       </Text>
+      {status.folderPath ? (
+        <Text style={styles.subtitle} numberOfLines={2} ellipsizeMode="head">
+          📁 {status.folderPath}
+        </Text>
+      ) : null}
 
       {isHashing && (
         <View style={styles.progressTrack}>

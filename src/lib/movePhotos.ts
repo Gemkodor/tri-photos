@@ -1,56 +1,5 @@
-import * as FileSystem from 'expo-file-system/legacy';
-import { StorageAccessFramework } from 'expo-file-system/legacy';
-
-const MIME_TYPES: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  heic: 'image/heic',
-  heif: 'image/heif',
-  bmp: 'image/bmp',
-  gif: 'image/gif',
-};
-
-function splitNameAndExtension(name: string): { base: string; mime: string } {
-  const dot = name.lastIndexOf('.');
-  if (dot === -1) return { base: name, mime: 'application/octet-stream' };
-  const extension = name.slice(dot + 1).toLowerCase();
-  return { base: name.slice(0, dot), mime: MIME_TYPES[extension] ?? 'application/octet-stream' };
-}
-
-/**
- * Extracts a display name from a SAF document URI - same logic as
- * imageFiles.ts/trash.ts/albumExport.ts, duplicated locally to avoid a
- * circular import.
- */
-function getEntryDisplayName(uri: string): string {
-  try {
-    const decoded = decodeURIComponent(uri);
-    const lastSegment = decoded.split('/').pop() ?? decoded;
-    const afterColon = lastSegment.includes(':')
-      ? lastSegment.slice(lastSegment.lastIndexOf(':') + 1)
-      : lastSegment;
-    return afterColon.split('/').pop() ?? afterColon;
-  } catch {
-    return uri;
-  }
-}
-
-/** Finds a direct child folder of `parentUri` named `name`, creating it if it doesn't exist yet. */
-async function getOrCreateNamedFolder(parentUri: string, name: string): Promise<string> {
-  const entries = await StorageAccessFramework.readDirectoryAsync(parentUri);
-  for (const entryUri of entries) {
-    if (getEntryDisplayName(entryUri) !== name) continue;
-    try {
-      await StorageAccessFramework.readDirectoryAsync(entryUri);
-      return entryUri;
-    } catch {
-      // Same-named file, not a folder - keep looking / fall through to create below.
-    }
-  }
-  return StorageAccessFramework.makeDirectoryAsync(parentUri, name);
-}
+import { File } from 'expo-file-system';
+import { copyToFolder, getOrCreateNamedFolder } from './photoTransfer';
 
 /**
  * Moves each photo's bytes directly into `destFolderUri`, then deletes the
@@ -71,11 +20,8 @@ export async function movePhotosToFolder(
   for (let i = 0; i < photos.length; i++) {
     const photo = photos[i];
     try {
-      const { base, mime } = splitNameAndExtension(photo.name);
-      const newFileUri = await StorageAccessFramework.createFileAsync(destFolderUri, base, mime);
-      const content = await FileSystem.readAsStringAsync(photo.uri, { encoding: 'base64' });
-      await FileSystem.writeAsStringAsync(newFileUri, content, { encoding: 'base64' });
-      await FileSystem.deleteAsync(photo.uri, { idempotent: true });
+      await copyToFolder(photo.uri, photo.name, destFolderUri);
+      new File(photo.uri).delete();
       movedUris.push(photo.uri);
     } catch (error) {
       console.warn('Erreur déplacement photo', error);

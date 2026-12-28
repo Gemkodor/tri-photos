@@ -1,7 +1,6 @@
-import * as FileSystem from 'expo-file-system/legacy';
 import { StatusBar } from 'expo-status-bar';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, AppState, StyleSheet, View } from 'react-native';
+import { Alert, AppState, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import HashWorker, { HashWorkerHandle } from './src/components/HashWorker';
 import { copyPhotosToFolder, copyPhotosToNewFolder } from './src/lib/albumExport';
@@ -9,7 +8,8 @@ import {
   getSavedAnalysis,
   getSavedFavorites,
   saveAnalysis,
-  saveFavorites,
+  readDuplicateCache,
+  saveDuplicateCache,
   type SavedAnalysis,
 } from './src/lib/analysisStorage';
 import {
@@ -33,7 +33,7 @@ import {
 } from './src/lib/duplicateGroups';
 import { listSubfolders, pickFolder, scanFolderForImages, type SubfolderEntry } from './src/lib/imageFiles';
 import { movePhotosToFolder, movePhotosToNewFolder } from './src/lib/movePhotos';
-import { hashPhoto, type HashedPhoto } from './src/lib/perceptualHash';
+import { albumPhoto, hashPhoto, type HashedPhoto } from './src/lib/perceptualHash';
 import {
   getLastFolderUri,
   getTrashEntries,
@@ -55,7 +55,7 @@ import { colors } from './src/theme';
 
 type Screen = 'home' | 'scanning' | 'results' | 'trash' | 'subfolders';
 
-/** Steps still offered from the home screen: duplicates, and the moments flow (moments -> later -> final -> album). */
+/** Steps still reachable from the home screen or from an existing sort. */
 const REACHABLE_MODES: SortMode[] = ['duplicates', 'moments', 'momentsLater', 'momentsFinal', 'album'];
 
 function isMomentsPart(mode: SortMode): boolean {
@@ -78,16 +78,7 @@ export default function App() {
     hashedCount: 0,
   });
   const [hashedPhotos, setHashedPhotos] = useState<HashedPhoto[]>([]);
-  // The duplicates step deliberately skips computing sharpness (it doesn't
-  // need it, and skipping it keeps that step as fast as possible - see
-  // hashPhoto's needSharpness option) - so hashedPhotos from that step alone
-  // can't be reused for the similar/final steps, which do need it. Tracks
-  // whether a real rescan is needed when moving to one of those.
-  const [hasSharpness, setHasSharpness] = useState(true);
-  // Debug-only: why face detection did or didn't come up during the last
-  // scan, shown on the results screen so this can be checked without ever
-  // needing to look at logs.
-  const [faceModelDiagnostic, setFaceModelDiagnostic] = useState<string | null>(null);
+  const [scanFaces, setScanFaces] = useState(false);
   const [mode, setMode] = useState<SortMode>('duplicates');
   const [similarityThreshold, setSimilarityThreshold] = useState(
     SORT_STEPS.duplicates.defaultThreshold
@@ -143,6 +134,7 @@ export default function App() {
   } | null>(null);
 
   const hashWorkerRef = useRef<HashWorkerHandle>(null);
+  const handlingTrash = useRef(false);
 
   const groups = useMemo(() => {
     // Every step of the moments flow (incl. the album) reads the hand-edited
@@ -154,96 +146,94 @@ export default function App() {
   }, [hashedPhotos, similarityThreshold, mode, momentGroups]);
 
   const trashReminder = useMemo(() => getTrashReminder(trashEntries), [trashEntries]);
+  const resumeLabel = useMemo(() => {
+    if (!hashedPhotos.length) return null;
+    const folders = new Set(hashedPhotos.map((p) => p.folderPath));
+    const source = folders.size === 1
+      ? hashedPhotos[0].folderPath || 'Dossier racine'
+      : folders.size + ' dossiers';
+    return SORT_STEPS[mode].shortTitle + ' · ' + source;
+  }, [hashedPhotos, mode]);
 
-  // Every saveAnalysis call above fired-and-forgot, independently - two
-  // edits made in quick succession (e.g. two moment reorders) could finish
-  // writing out of order, with the *older* one landing last and silently
-  // reverting the newer one (a plausible explanation for moments Flavie had
-  // just rearranged "changing back" on their own). Chaining every write
-  // after the previous one's write has actually finished guarantees they
-  // land in the same order they were made in.
-  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
-  function queueSaveAnalysis(analysis: SavedAnalysis): Promise<void> {
-    const run = saveChainRef.current.catch(() => {}).then(() => saveAnalysis(analysis));
-    saveChainRef.current = run;
-    return run;
+  // One snapshot for the photo list, hand-edited moments and choices. Save
+  // once after a burst of taps and flush immediately when leaving the app.
+  const [analysisReady, setAnalysisReady] = useState(false);
+  const [skipped, setSkipped] = useState<string[]>([]);
+  const currentAnalysisRef = useRef<SavedAnalysis | null>(null);
+  const saveChainRef = useRef(Promise.resolve());
+  const warnedAboutSave = useRef(false);
+
+  function flushAnalysis() {
+    const snapshot = currentAnalysisRef.current;
+    if (!snapshot) return;
+    currentAnalysisRef.current = null;
+    saveChainRef.current = saveChainRef.current.then(async () => {
+      try {
+        await saveAnalysis(snapshot);
+        warnedAboutSave.current = false;
+      } catch {
+        if (!warnedAboutSave.current) {
+          Alert.alert('Sauvegarde impossible', 'Les derniers choix risquent de ne pas être conservés. Vérifie la place disponible sur le téléphone.');
+          warnedAboutSave.current = true;
+        }
+      }
+    });
   }
 
-  // Second half of the same problem: if Android kills the app shortly after
-  // an edit (switching app, locking the screen), a save that was still in
-  // flight - or hadn't even started yet - never reaches storage, and the
-  // most recent changes are gone next time the app opens. Keeping the
-  // latest snapshot in a ref (always current, unlike a value captured in a
-  // callback) and flushing it the moment the app leaves the foreground
-  // catches it before that can happen.
-  const currentAnalysisRef = useRef<SavedAnalysis | null>(null);
   useEffect(() => {
-    currentAnalysisRef.current = lastFolderUri
-      ? {
-          folderUri: lastFolderUri,
-          similarityThreshold,
-          hashedPhotos,
-          reviewedGroupKeys: Array.from(reviewedGroupKeys),
-          mode,
-          momentGroups,
-        }
-      : null;
-  }, [lastFolderUri, similarityThreshold, hashedPhotos, reviewedGroupKeys, mode, momentGroups]);
+    if (!analysisReady || !lastFolderUri) return;
+    currentAnalysisRef.current = {
+      folderUri: lastFolderUri, similarityThreshold, hashedPhotos, mode, momentGroups, skipped,
+      reviewedGroupKeys: [...reviewedGroupKeys],
+      kept: [...keptUris], later: [...laterUris], selected: [...selected],
+      album: [...albumUris], favorites: [...favoriteUris],
+    };
+    if (AppState.currentState !== 'active') {
+      flushAnalysis();
+      return;
+    }
+    const timer = setTimeout(flushAnalysis, 400);
+    return () => clearTimeout(timer);
+  }, [analysisReady, lastFolderUri, similarityThreshold, hashedPhotos, reviewedGroupKeys, mode,
+    momentGroups, skipped, keptUris, laterUris, selected, albumUris, favoriteUris]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active' && currentAnalysisRef.current) {
-        queueSaveAnalysis(currentAnalysisRef.current);
-      }
+      if (nextState !== 'active') flushAnalysis();
     });
     return () => subscription.remove();
   }, []);
 
-
   useEffect(() => {
-    getLastFolderUri().then(setLastFolderUriState);
-    getSavedFavorites().then((uris) => {
-      setFavoriteUris(new Set(uris));
-      // Already ticked for the album when it opens, same as right after marking them.
-      setAlbumUris(new Set(uris));
-    });
-    refreshTrash();
-    getSavedAnalysis().then((saved) => {
-      if (saved && saved.hashedPhotos.length > 0) {
-        setHashedPhotos(saved.hashedPhotos);
-        setSimilarityThreshold(saved.similarityThreshold);
-        setReviewedGroupKeys(new Set(saved.reviewedGroupKeys ?? []));
-        // A save from an older version of the app could carry a step that
-        // no longer exists (the sorting path has changed over time) - fall
-        // back rather than restoring into a step the app can't render.
-        // Only the steps still reachable from the home screen (the older
-        // "sorting" and "quality" parts aren't offered anymore).
-        const restoredMode =
-          saved.mode && REACHABLE_MODES.includes(saved.mode) ? saved.mode : 'duplicates';
-        setMode(restoredMode);
-        setHasSharpness(restoredMode !== 'duplicates');
-        // A save from before momentGroups was persisted (or the mode wasn't
-        // "moments" at save time) has none - recompute fresh rather than
-        // showing an empty "moments" step for no reason.
-        setMomentGroups(
-          saved.momentGroups ??
-            (isMomentsPart(restoredMode) ? groupByMomentsSorted(saved.hashedPhotos, MOMENT_GAP_MS) : [])
-        );
-        setScreen('results');
-      }
-    });
-  }, []);
-
-  // Skips the very first run (empty set, before favorites finish loading),
-  // which would otherwise overwrite what was saved.
-  const favoritesLoaded = useRef(false);
-  useEffect(() => {
-    if (!favoritesLoaded.current) {
-      favoritesLoaded.current = true;
-      return;
+    async function restoreSession() {
+      const [saved, last, entries] = await Promise.all([
+        getSavedAnalysis(), getLastFolderUri(), getTrashEntries(),
+      ]);
+      setTrashEntries(entries);
+      setLastFolderUriState(saved?.folderUri ?? last);
+      if (!saved?.hashedPhotos.length) return;
+      const restoredMode = saved.mode && REACHABLE_MODES.includes(saved.mode) ? saved.mode : 'duplicates';
+      const valid = new Set(saved.hashedPhotos.map((p) => p.uri));
+      const restore = (uris?: string[]) => new Set(uris?.filter((uri) => valid.has(uri)));
+      const favorites = restore(saved.favorites ?? await getSavedFavorites());
+      setHashedPhotos(saved.hashedPhotos);
+      setSimilarityThreshold(saved.similarityThreshold);
+      setReviewedGroupKeys(new Set(saved.reviewedGroupKeys));
+      setMode(restoredMode);
+      setMomentGroups(isMomentsPart(restoredMode)
+        ? saved.momentGroups ?? groupByMomentsSorted(saved.hashedPhotos, MOMENT_GAP_MS)
+        : []);
+      setFavoriteUris(favorites);
+      setAlbumUris(saved.album ? restore(saved.album) : new Set(favorites));
+      setKeptUris(restore(saved.kept));
+      setLaterUris(restore(saved.later));
+      setSelected(restore(saved.selected));
+      setSkipped(saved.skipped ?? []);
+      setAnalysisReady(true);
+      setScreen('results');
     }
-    saveFavorites(Array.from(favoriteUris));
-  }, [favoriteUris]);
+    restoreSession().catch(() => Alert.alert('Reprise impossible', 'Impossible de relire le dernier tri.'));
+  }, []);
 
   async function refreshTrash() {
     setTrashEntries(await getTrashEntries());
@@ -255,80 +245,82 @@ export default function App() {
     subfolderFilter?: Set<string> | null
   ) {
     setScreen('scanning');
+    setScanFaces(forMode === 'moments');
     setScanStatus({ phase: 'listing', foundImages: 0, hashedCount: 0 });
 
     try {
+      const unreadable: string[] = [];
       const images = await scanFolderForImages(
         folderUri,
-        (progress) => {
-          setScanStatus({ phase: 'listing', foundImages: progress.foundImages, hashedCount: 0 });
-        },
-        subfolderFilter
+        ({ foundImages }) => setScanStatus({ phase: 'listing', foundImages, hashedCount: 0 }),
+        subfolderFilter,
+        (name) => unreadable.push('📁 ' + name)
       );
 
-      if (images.length === 0) {
-        Alert.alert('Aucune photo trouvée', "Ce dossier ne contient pas de photo à analyser.");
+      if (!images.length) {
+        Alert.alert('Aucune photo trouvée', unreadable.length
+          ? 'Dossiers inaccessibles\n' + unreadable.join('\n')
+          : 'Ce dossier ne contient pas de photo à analyser.');
         setScreen('home');
         return;
       }
 
+      // The standalone album is a folder browser. No pixel or face work
+      // is necessary to preview and copy the original files.
+      const hashed: HashedPhoto[] = [];
+      if (forMode === 'album') {
+        images.sort((a, b) => a.folderPath.localeCompare(b.folderPath) || a.name.localeCompare(b.name));
+        for (const image of images) hashed.push(albumPhoto(image));
+      } else {
+        await startScanningService(images.length);
+        const cache = forMode === 'duplicates' ? await readDuplicateCache() : null;
+        const worker = forMode === 'moments' ? hashWorkerRef.current : null;
+        if (forMode === 'moments' && !worker) throw new Error('Analyse des visages indisponible');
+        let lastPreview = 0;
+        let lastNotification = Date.now();
+        let firstError: string | null = null;
+        for (let i = 0; i < images.length; i++) {
+          const image = images[i];
+          if (Date.now() - lastPreview > 600) {
+            lastPreview = Date.now();
+            setScanStatus({
+              phase: 'hashing', foundImages: images.length, hashedCount: i,
+              currentPhotoUri: image.uri, folderPath: image.folderPath,
+            });
+          }
+          const { photo, error } = await hashPhoto(image, worker, cache?.get(image.uri));
+          // A run of cache hits otherwise keeps the JS thread busy with
+          // synchronous file metadata calls and never paints the progress.
+          if (cache?.size && (i + 1) % 40 === 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          }
+          if (photo) hashed.push(photo);
+          else {
+            unreadable.push([image.folderPath, image.name].filter(Boolean).join('/'));
+            firstError ??= error;
+          }
+          if (Date.now() - lastNotification > 1000 || i + 1 === images.length) {
+            lastNotification = Date.now();
+            await updateScanningProgress(i + 1, images.length);
+          }
+        }
+        await stopScanningService();
+        if (!hashed.length) {
+          Alert.alert('Aucune photo lisible', firstError ?? 'Vérifie les autorisations du dossier.');
+          setScreen('home');
+          return;
+        }
+        if (cache) await saveDuplicateCache(hashed).catch(() => {});
+      }
+
+      // Switch folder only after success, so locking the phone during a
+      // scan cannot save the previous photos under a new folder.
       await setLastFolderUri(folderUri);
       setLastFolderUriState(folderUri);
-
-      const worker = hashWorkerRef.current;
-      if (!worker) throw new Error('hash_worker_not_ready');
-
-      await startScanningService(images.length);
-
-      const hashed: HashedPhoto[] = [];
-      let firstError: string | null = null;
-      for (let i = 0; i < images.length; i++) {
-        setScanStatus({
-          phase: 'hashing',
-          foundImages: images.length,
-          hashedCount: i,
-          currentPhotoUri: images[i].uri,
-        });
-        const { photo, error } = await hashPhoto(images[i], worker, {
-          needSharpness: forMode !== 'duplicates',
-        });
-        if (photo) hashed.push(photo);
-        else if (error && !firstError) firstError = error;
-        setScanStatus({
-          phase: 'hashing',
-          foundImages: images.length,
-          hashedCount: i + 1,
-          currentPhotoUri: images[i].uri,
-        });
-        await updateScanningProgress(i + 1, images.length);
-      }
-
-      await stopScanningService();
-      setFaceModelDiagnostic(worker.getFaceModelDiagnostic());
-
-      // Every single photo failed to analyse - rather than silently landing
-      // on an empty, confusing results screen, show why so it isn't a
-      // guessing game (this shouldn't happen with a working folder, but
-      // it's much easier to fix a shown reason than an invisible one).
-      if (hashed.length === 0 && firstError) {
-        Alert.alert(
-          "L'analyse n'a rien donné",
-          `Aucune des ${images.length} photo${images.length > 1 ? 's' : ''} n'a pu être lue. Détail technique : ${firstError}`
-        );
-        setScreen('home');
-        return;
-      }
-
-      const threshold = SORT_STEPS[forMode].defaultThreshold;
-      const freshMomentGroups =
-        forMode === 'moments' ? groupByMomentsSorted(hashed, MOMENT_GAP_MS) : momentGroups;
       setHashedPhotos(hashed);
-      setHasSharpness(forMode !== 'duplicates');
-      if (forMode === 'moments') {
-        setMomentGroups(freshMomentGroups);
-      }
+      setMomentGroups(forMode === 'moments' ? groupByMomentsSorted(hashed, MOMENT_GAP_MS) : []);
       setMode(forMode);
-      setSimilarityThreshold(threshold);
+      setSimilarityThreshold(SORT_STEPS[forMode].defaultThreshold);
       setSelected(new Set());
       setLaterUris(new Set());
       setKeptUris(new Set());
@@ -336,15 +328,9 @@ export default function App() {
       setAlbumUris(new Set());
       setSecondaryActionUris(new Set());
       setReviewedGroupKeys(new Set());
+      setSkipped(unreadable);
+      setAnalysisReady(true);
       setScreen('results');
-      await queueSaveAnalysis({
-        folderUri,
-        similarityThreshold: threshold,
-        hashedPhotos: hashed,
-        reviewedGroupKeys: [],
-        mode: forMode,
-        momentGroups: freshMomentGroups,
-      });
     } catch (error) {
       console.warn('Erreur pendant l’analyse', error);
       await stopScanningService();
@@ -369,6 +355,29 @@ export default function App() {
         return;
       }
       const root = lastFolderUri;
+      async function finishTrash(action: typeof restoreAll) {
+        if (handlingTrash.current) return resolve(false);
+        handlingTrash.current = true;
+        setMovingProgress({ current: 0, total: trashEntries.length });
+        try {
+          const { movedCount, missingCount } = await action(root, (current, total) =>
+            setMovingProgress({ current, total })
+          );
+          await refreshTrash();
+          if (movedCount !== trashEntries.length || missingCount) {
+            Alert.alert('Rangement incomplet', 'Vérifie la corbeille avant de changer de dossier.');
+            resolve(false);
+            return;
+          }
+          resolve(true);
+        } catch {
+          Alert.alert('Rangement interrompu', 'Vérifie la corbeille et les autorisations du dossier.');
+          resolve(false);
+        } finally {
+          handlingTrash.current = false;
+          setMovingProgress(null);
+        }
+      }
       Alert.alert(
         "La corbeille n'est pas vide",
         `Tu as ${trashEntries.length} photo${trashEntries.length > 1 ? 's' : ''} dans la corbeille. ${question}`,
@@ -376,19 +385,11 @@ export default function App() {
           { text: 'Annuler', style: 'cancel', onPress: () => resolve(false) },
           {
             text: 'Restaurer tout',
-            onPress: async () => {
-              await restoreAll(root);
-              await refreshTrash();
-              resolve(true);
-            },
+            onPress: () => finishTrash(restoreAll),
           },
           {
             text: 'Les mettre de côté',
-            onPress: async () => {
-              await moveAllToSetAside(root);
-              await refreshTrash();
-              resolve(true);
-            },
+            onPress: () => finishTrash(moveAllToSetAside),
           },
         ]
       );
@@ -459,30 +460,12 @@ export default function App() {
   }
 
   function handleChangeSimilarity(threshold: number) {
+    if (threshold === similarityThreshold) return;
     setSimilarityThreshold(threshold);
     setSelected(new Set());
-    if (lastFolderUri) {
-      queueSaveAnalysis({
-        folderUri: lastFolderUri,
-        similarityThreshold: threshold,
-        hashedPhotos,
-        reviewedGroupKeys: Array.from(reviewedGroupKeys),
-        mode,
-        momentGroups,
-      });
-    }
   }
 
   function switchMode(newMode: SortMode) {
-    // Defensive only: the UI now never offers a jump between the duplicates
-    // part and the sorting part (each has its own entry point on the home
-    // screen), so this shouldn't normally trigger - but if it ever did, a
-    // bare hash with no sharpness isn't enough for the sorting steps, so a
-    // real rescan is needed rather than switching onto incomplete data.
-    if (newMode !== 'duplicates' && !hasSharpness && lastFolderUri) {
-      analyzeFolder(lastFolderUri, newMode);
-      return;
-    }
     // "blurry" and "final" don't have their own grouping - they read the
     // same groups "similar" already computed (to know which blurry photos
     // have no group to compare against, and to keep marking each group's
@@ -499,33 +482,13 @@ export default function App() {
     // corbeille or "voir plus tard" on one step (especially "decide", whose
     // whole point is to carry marks into "later") should still be marked
     // that way after moving to another step, not silently forgotten.
-    setReviewedGroupKeys(new Set());
-    if (lastFolderUri) {
-      queueSaveAnalysis({
-        folderUri: lastFolderUri,
-        similarityThreshold: threshold,
-        hashedPhotos,
-        reviewedGroupKeys: [],
-        mode: newMode,
-        momentGroups,
-      });
-    }
+    // Keep the reviewed moments when visiting the album and coming back.
   }
 
   function markGroupReviewed(key: string) {
     setReviewedGroupKeys((prev) => {
       const next = new Set(prev);
       next.add(key);
-      if (lastFolderUri) {
-        queueSaveAnalysis({
-          folderUri: lastFolderUri,
-          similarityThreshold,
-          hashedPhotos,
-          reviewedGroupKeys: Array.from(next),
-          mode,
-          momentGroups,
-        });
-      }
       return next;
     });
   }
@@ -550,20 +513,25 @@ export default function App() {
     });
   }
 
-  function selectExceptBest(uris: string[]) {
+  function selectExceptBest(uris: string[], protectedUris: string[] = []) {
+    const targets = new Set(uris);
     setSelected((prev) => {
-      const next = new Set(prev);
-      uris.forEach((uri) => next.add(uri));
+      const next = new Set([...prev, ...uris]);
+      protectedUris.forEach((uri) => next.delete(uri));
       return next;
     });
-    setLaterUris((prev) => {
-      const next = new Set(prev);
-      let changed = false;
-      uris.forEach((uri) => {
-        if (next.delete(uri)) changed = true;
-      });
-      return changed ? next : prev;
-    });
+    setLaterUris((prev) => new Set([...prev].filter((uri) => !targets.has(uri))));
+    setKeptUris((prev) => new Set([...prev].filter((uri) => !targets.has(uri))));
+  }
+
+  function forgetPhotos(uris: Set<string>) {
+    const prune = (prev: Set<string>) => new Set([...prev].filter((uri) => !uris.has(uri)));
+    setSelected(prune);
+    setLaterUris(prune);
+    setKeptUris(prune);
+    setFavoriteUris(prune);
+    setAlbumUris(prune);
+    setSecondaryActionUris(prune);
   }
 
   function toggleAlbum(uri: string) {
@@ -583,7 +551,7 @@ export default function App() {
     copy: (
       photos: { uri: string; name: string }[],
       onProgress: (current: number, total: number) => void
-    ) => Promise<{ copiedCount: number; failedCount: number }>,
+    ) => Promise<{ copiedCount: number; failedCount: number; copiedUris: string[] }>,
     destinationLabel: string
   ) {
     const toExport = hashedPhotos.filter((p) => albumUris.has(p.uri));
@@ -591,21 +559,14 @@ export default function App() {
     setAlbumExporting(true);
     setAlbumExportProgress({ current: 0, total: toExport.length });
     try {
-      const { copiedCount, failedCount } = await copy(
+      const { copiedCount, failedCount, copiedUris } = await copy(
         toExport.map((p) => ({ uri: p.uri, name: p.name })),
         (current, total) => setAlbumExportProgress({ current, total })
       );
-      // Copied photos have nothing more to do here - clearing the
-      // selection makes it easy to pick a fresh batch right away instead
-      // of having to untick everything that was just copied.
-      setAlbumUris(new Set());
-      // Copied favorites have done their job - no longer ♥ (and so not
-      // ticked again next time the album opens).
-      setFavoriteUris((prev) => {
-        const next = new Set(prev);
-        toExport.forEach((p) => next.delete(p.uri));
-        return next;
-      });
+      const copied = new Set(copiedUris);
+      const uncheck = (prev: Set<string>) => new Set([...prev].filter((uri) => !copied.has(uri)));
+      setAlbumUris(uncheck);
+      setFavoriteUris(uncheck);
       if (failedCount === 0) {
         Alert.alert(
           'Album créé',
@@ -613,7 +574,7 @@ export default function App() {
         );
       } else {
         Alert.alert(
-          'Album créé, avec quelques soucis',
+          copiedCount ? 'Copie partielle' : 'Aucune photo copiée',
           `${copiedCount} photo${copiedCount > 1 ? 's' : ''} copiée${copiedCount > 1 ? 's' : ''}, mais ${failedCount} n'${failedCount > 1 ? 'ont' : 'a'} pas pu être copiée${failedCount > 1 ? 's' : ''}. Réessaie pour celles qui manquent.`
         );
       }
@@ -709,21 +670,7 @@ export default function App() {
                 .filter((g) => g.photos.length > 0);
               setHashedPhotos(remaining);
               setMomentGroups(prunedMomentGroups);
-              setSecondaryActionUris((prev) => {
-                const next = new Set(prev);
-                handledUris.forEach((uri) => next.delete(uri));
-                return next;
-              });
-              if (lastFolderUri) {
-                await queueSaveAnalysis({
-                  folderUri: lastFolderUri,
-                  similarityThreshold,
-                  hashedPhotos: remaining,
-                  reviewedGroupKeys: Array.from(reviewedGroupKeys),
-                  mode,
-                  momentGroups: prunedMomentGroups,
-                });
-              }
+              forgetPhotos(handledUris);
               if (failedCount === 0) {
                 Alert.alert(
                   'Photos déplacées',
@@ -774,7 +721,7 @@ export default function App() {
     copy: (
       photos: { uri: string; name: string }[],
       onProgress: (current: number, total: number) => void
-    ) => Promise<{ copiedCount: number; failedCount: number }>,
+    ) => Promise<{ copiedCount: number; failedCount: number; copiedUris: string[] }>,
     destinationLabel: string
   ) {
     const toExport = hashedPhotos.filter((p) => secondaryActionUris.has(p.uri));
@@ -782,11 +729,12 @@ export default function App() {
     setSecondaryActionRunning(true);
     setSecondaryActionProgress({ current: 0, total: toExport.length });
     try {
-      const { copiedCount, failedCount } = await copy(
+      const { copiedCount, failedCount, copiedUris } = await copy(
         toExport.map((p) => ({ uri: p.uri, name: p.name })),
         (current, total) => setSecondaryActionProgress({ current, total })
       );
-      setSecondaryActionUris(new Set());
+      const copied = new Set(copiedUris);
+      setSecondaryActionUris((prev) => new Set([...prev].filter((uri) => !copied.has(uri))));
       if (failedCount === 0) {
         Alert.alert(
           'Photos copiées',
@@ -918,16 +866,6 @@ export default function App() {
     // Hand-edits like this one can't be recomputed from scratch on reopen
     // (unlike every other step's grouping) - has to be saved as-is or
     // they're gone the moment the app closes.
-    if (lastFolderUri) {
-      queueSaveAnalysis({
-        folderUri: lastFolderUri,
-        similarityThreshold,
-        hashedPhotos,
-        reviewedGroupKeys: Array.from(reviewedGroupKeys),
-        mode,
-        momentGroups: next,
-      });
-    }
   }
 
   /** Nudges a "moments" group one spot up or down in the list, for easy manual reordering. */
@@ -938,30 +876,16 @@ export default function App() {
     const next = [...momentGroups];
     [next[index], next[swapWith]] = [next[swapWith], next[index]];
     setMomentGroups(next);
-    if (lastFolderUri) {
-      queueSaveAnalysis({
-        folderUri: lastFolderUri,
-        similarityThreshold,
-        hashedPhotos,
-        reviewedGroupKeys: Array.from(reviewedGroupKeys),
-        mode,
-        momentGroups: next,
-      });
-    }
   }
 
   function commitMomentGroups(next: DuplicateGroup[]) {
     setMomentGroups(next);
-    if (lastFolderUri) {
-      queueSaveAnalysis({
-        folderUri: lastFolderUri,
-        similarityThreshold,
-        hashedPhotos,
-        reviewedGroupKeys: Array.from(reviewedGroupKeys),
-        mode,
-        momentGroups: next,
-      });
-    }
+  }
+
+  function renameMoment(groupId: string, title: string) {
+    setMomentGroups((prev) => prev.map((g) =>
+      g.id === groupId ? { ...g, title: title.trim() || undefined } : g
+    ));
   }
 
   /** Puts `photoUri` right before `beforeUri` within its moment (or at the very end with null) - a far move in one step instead of nudging one spot at a time. */
@@ -1029,6 +953,7 @@ export default function App() {
         splitBySimilarity(g.photos, threshold, colorMin).forEach((photos, i) => {
           next.push({
             id: i === 0 ? g.id : `moment-split-${Date.now()}-${counter++}`,
+            title: i === 0 ? g.title : undefined,
             photos,
           });
         });
@@ -1069,13 +994,21 @@ export default function App() {
     const toDelete = hashedPhotos.filter((p) => uriSet.has(p.uri));
     if (toDelete.length === 0) return;
 
+    const allCopies = mode === 'duplicates'
+      ? groups.filter((g) => g.photos.every((p) => uriSet.has(p.uri))).length
+      : 0;
+    const warning = allCopies
+      ? `Attention, toutes les versions sont cochées dans ${allCopies} groupe${allCopies > 1 ? 's' : ''}.\n\n`
+      : '';
+    const folders = new Set(toDelete.map((p) => p.folderPath));
+    const origin = folders.size === 1 ? toDelete[0].folderPath : folders.size + ' dossiers';
     Alert.alert(
-      'Jeter ces photos ?',
-      `${toDelete.length} photo${toDelete.length > 1 ? 's' : ''} seront retirées de leur dossier et rangées dans la corbeille de l'appli. Rien n'est supprimé pour de bon, tu pourras les récupérer.`,
+      'Mettre à la corbeille ?',
+      warning + `${toDelete.length} photo${toDelete.length > 1 ? 's' : ''} · ${origin}\n\nTu pourras les restaurer ou les ranger dans « De côté ».`,
       [
         { text: 'Annuler', style: 'cancel' },
         {
-          text: 'Jeter',
+          text: 'Mettre à la corbeille',
           style: 'destructive',
           onPress: async () => {
             setDeleting(true);
@@ -1088,17 +1021,11 @@ export default function App() {
               let failedCount = 0;
               for (const photo of toDelete) {
                 try {
-                  const info = await FileSystem.getInfoAsync(photo.uri);
-                  if (!info.exists) {
-                    // Already gone (deleted elsewhere) - nothing to move,
-                    // just stop tracking it like the others.
-                    handledUris.add(photo.uri);
-                    continue;
-                  }
                   await moveToTrash({
                     uri: photo.uri,
                     name: photo.name,
                     folderPath: photo.folderPath,
+                    rootUri: lastFolderUri ?? undefined,
                   });
                   handledUris.add(photo.uri);
                 } catch (error) {
@@ -1132,22 +1059,8 @@ export default function App() {
               setHashedPhotos(remaining);
               setMomentGroups(prunedMomentGroups);
               setReviewedGroupKeys(migratedReviewedKeys);
-              setSelected((prev) => {
-                const next = new Set(prev);
-                handledUris.forEach((uri) => next.delete(uri));
-                return next;
-              });
+              forgetPhotos(handledUris);
               await refreshTrash();
-              if (lastFolderUri) {
-                await queueSaveAnalysis({
-                  folderUri: lastFolderUri,
-                  similarityThreshold,
-                  hashedPhotos: remaining,
-                  reviewedGroupKeys: Array.from(migratedReviewedKeys),
-                  mode,
-                  momentGroups: prunedMomentGroups,
-                });
-              }
               if (failedCount > 0) {
                 Alert.alert(
                   'Un souci est survenu',
@@ -1170,89 +1083,39 @@ export default function App() {
   const MISSING_SOURCE_MESSAGE =
     "Le fichier que l'appli avait mis de côté pour cette photo a disparu (par exemple si l'appli a été réinstallée entre-temps) - il n'y avait donc plus rien à ranger ni à restaurer, et elle a été retirée de la corbeille.";
 
-  async function handleSetAsideOne(id: string) {
+  async function handleTrashAction(action: 'restore' | 'aside', id?: string) {
+    if (handlingTrash.current) return;
     if (!lastFolderUri) {
-      Alert.alert('Un souci est survenu', "Je ne sais pas dans quel dossier ranger cette photo.");
+      Alert.alert('Dossier inconnu', 'Impossible de retrouver le dossier analysé.');
       return;
     }
-    const result = await moveOneToSetAside(id, lastFolderUri);
-    await refreshTrash();
-    if (result === 'missing') {
-      Alert.alert('Photo introuvable', MISSING_SOURCE_MESSAGE);
-    } else if (result === 'failed') {
-      Alert.alert('Un souci est survenu', "Je n'ai pas réussi à ranger cette photo. Réessaie.");
-    }
-  }
-
-  async function handleSetAsideAll() {
-    if (!lastFolderUri) {
-      Alert.alert('Un souci est survenu', "Je ne sais pas dans quel dossier ranger ces photos.");
-      return;
-    }
-    const before = trashEntries.length;
-    setMovingProgress({ current: 0, total: before });
-    const { movedCount, missingCount } = await moveAllToSetAside(lastFolderUri, (current, total) =>
-      setMovingProgress({ current, total })
-    );
-    setMovingProgress(null);
-    await refreshTrash();
-    const stillStuck = before - movedCount - missingCount;
-    if (missingCount > 0) {
-      Alert.alert(
-        'Certaines photos étaient introuvables',
-        `${missingCount} photo${missingCount > 1 ? 's' : ''} n'avaient plus de fichier retrouvable et ${missingCount > 1 ? 'ont' : 'a'} été retirée${missingCount > 1 ? 's' : ''} de la corbeille.` +
-          (stillStuck > 0
-            ? ` ${stillStuck} autre${stillStuck > 1 ? 's' : ''} n'ont pas pu être rangée${stillStuck > 1 ? 's' : ''} et restent dans la corbeille. Réessaie.`
-            : '')
-      );
-    } else if (stillStuck > 0) {
-      Alert.alert(
-        'Un souci est survenu',
-        `${stillStuck} sur ${before} n'ont pas pu être rangées et restent dans la corbeille. Réessaie.`
-      );
-    }
-  }
-
-  async function handleRestoreOne(id: string) {
-    if (!lastFolderUri) {
-      Alert.alert('Un souci est survenu', "Je ne sais pas dans quel dossier restaurer cette photo.");
-      return;
-    }
-    const result = await restoreOne(id, lastFolderUri);
-    await refreshTrash();
-    if (result === 'missing') {
-      Alert.alert('Photo introuvable', MISSING_SOURCE_MESSAGE);
-    } else if (result === 'failed') {
-      Alert.alert('Un souci est survenu', "Je n'ai pas réussi à restaurer cette photo. Réessaie.");
-    }
-  }
-
-  async function handleRestoreAll() {
-    if (!lastFolderUri) {
-      Alert.alert('Un souci est survenu', "Je ne sais pas dans quel dossier restaurer ces photos.");
-      return;
-    }
-    const before = trashEntries.length;
-    setMovingProgress({ current: 0, total: before });
-    const { movedCount, missingCount } = await restoreAll(lastFolderUri, (current, total) =>
-      setMovingProgress({ current, total })
-    );
-    setMovingProgress(null);
-    await refreshTrash();
-    const stillStuck = before - movedCount - missingCount;
-    if (missingCount > 0) {
-      Alert.alert(
-        'Certaines photos étaient introuvables',
-        `${missingCount} photo${missingCount > 1 ? 's' : ''} n'avaient plus de fichier retrouvable et ${missingCount > 1 ? 'ont' : 'a'} été retirée${missingCount > 1 ? 's' : ''} de la corbeille.` +
-          (stillStuck > 0
-            ? ` ${stillStuck} autre${stillStuck > 1 ? 's' : ''} n'ont pas pu être restaurée${stillStuck > 1 ? 's' : ''} et restent dans la corbeille. Réessaie.`
-            : '')
-      );
-    } else if (stillStuck > 0) {
-      Alert.alert(
-        'Un souci est survenu',
-        `${stillStuck} sur ${before} n'ont pas pu être restaurées et restent dans la corbeille. Réessaie.`
-      );
+    handlingTrash.current = true;
+    const total = id ? 1 : trashEntries.length;
+    const onProgress = (current: number) => setMovingProgress({ current, total });
+    onProgress(0);
+    try {
+      if (id) {
+        const relocate = action === 'restore' ? restoreOne : moveOneToSetAside;
+        const result = await relocate(id, lastFolderUri);
+        if (result === 'missing') Alert.alert('Photo introuvable', MISSING_SOURCE_MESSAGE);
+        if (result === 'failed') Alert.alert('Déplacement impossible', 'La photo reste dans la corbeille.');
+      } else {
+        const relocate = action === 'restore' ? restoreAll : moveAllToSetAside;
+        const { movedCount, missingCount } = await relocate(lastFolderUri, onProgress);
+        const remaining = total - movedCount - missingCount;
+        if (missingCount || remaining) {
+          const message = [];
+          if (missingCount) message.push('Fichiers introuvables · ' + missingCount);
+          if (remaining) message.push('À réessayer dans la corbeille · ' + remaining);
+          Alert.alert('Déplacement incomplet', message.join('\n'));
+        }
+      }
+      await refreshTrash();
+    } catch {
+      Alert.alert('Déplacement interrompu', 'Vérifie la corbeille et les autorisations du dossier.');
+    } finally {
+      handlingTrash.current = false;
+      setMovingProgress(null);
     }
   }
 
@@ -1260,15 +1123,22 @@ export default function App() {
     <SafeAreaProvider>
       <SafeContent>
         <StatusBar style="dark" />
+        {movingProgress && screen !== 'trash' && (
+          <View style={styles.transfer}>
+            <Text>Déplacement en cours… {movingProgress.current} / {movingProgress.total}</Text>
+          </View>
+        )}
         {/*
           Only mounted while actually scanning: this WebView, even hidden,
           was found to break the layout of other screens on some Android
           devices (content squeezed into the bottom of the screen).
         */}
-        {screen === 'scanning' && <HashWorker ref={hashWorkerRef} />}
+        {screen === 'scanning' && scanFaces && <HashWorker ref={hashWorkerRef} />}
 
         {screen === 'home' && (
           <HomeScreen
+            resumeLabel={resumeLabel}
+            onResume={() => setScreen('results')}
             hasLastFolder={!!lastFolderUri}
             trashCount={trashEntries.length}
             trashReminder={trashReminder}
@@ -1313,8 +1183,9 @@ export default function App() {
             onOpenTrash={() => setScreen('trash')}
             onSwitchMode={switchMode}
             onFinishSorting={handleFinishSorting}
-            faceModelDiagnostic={faceModelDiagnostic}
+            skipped={skipped}
             onMoveMomentPhotos={moveMomentPhotos}
+            onRenameMoment={renameMoment}
             onMoveMomentGroup={moveMomentGroup}
             onReorderMomentPhoto={reorderMomentPhoto}
             onMoveMomentGroupTo={moveMomentGroupTo}
@@ -1343,10 +1214,10 @@ export default function App() {
         {screen === 'trash' && (
           <TrashScreen
             entries={trashEntries}
-            onSetAsideOne={handleSetAsideOne}
-            onSetAsideAll={handleSetAsideAll}
-            onRestoreOne={handleRestoreOne}
-            onRestoreAll={handleRestoreAll}
+            onSetAsideOne={(id) => handleTrashAction('aside', id)}
+            onSetAsideAll={() => handleTrashAction('aside')}
+            onRestoreOne={(id) => handleTrashAction('restore', id)}
+            onRestoreAll={() => handleTrashAction('restore')}
             onBack={() => setScreen(hashedPhotos.length > 0 ? 'results' : 'home')}
             movingProgress={movingProgress}
           />
@@ -1382,6 +1253,13 @@ function SafeContent({ children }: { children: React.ReactNode }) {
 }
 
 const styles = StyleSheet.create({
+  transfer: {
+    ...StyleSheet.absoluteFill,
+    zIndex: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.background,
+  },
   safeArea: {
     flex: 1,
     backgroundColor: colors.background,

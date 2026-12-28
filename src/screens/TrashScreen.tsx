@@ -49,14 +49,13 @@ export default function TrashScreen({
   return (
     <View style={styles.container}>
       <View style={styles.header}>
-        <Pressable onPress={onBack} hitSlop={12}>
+        <Pressable onPress={onBack} hitSlop={12} disabled={!!movingProgress}>
           <Text style={styles.backLink}>‹ Retour</Text>
         </Pressable>
         <Text style={styles.headerTitle}>Corbeille</Text>
         <Text style={styles.headerSubtitle}>
-          Ces photos ont été retirées de leur dossier. Elles restent sur ton téléphone, en
-          sécurité. Range-les dans "De côté" pour vraiment libérer de la place dans le dossier
-          d'origine, ou restaure-les si tu as changé d'avis - rien n'est jamais supprimé.
+          Restaure les photos dans leur dossier d’origine ou range-les dans « De côté » pour
+          les vérifier toi-même. Range-les avant de désinstaller l’application.
         </Text>
       </View>
 
@@ -79,8 +78,8 @@ export default function TrashScreen({
                   style={styles.thumb}
                   contentFit="cover"
                 />
-                <Text style={styles.rowName} numberOfLines={1}>
-                  {item.originalName}
+                <Text style={styles.rowName} numberOfLines={3} ellipsizeMode="head">
+                  {item.originalName}{'\n'}{item.folderPath}
                 </Text>
                 <View style={styles.rowActions}>
                   <Pressable

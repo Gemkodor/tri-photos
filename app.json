@@ -1,8 +1,8 @@
 {
   "expo": {
-    "name": "Tri Photos 2.0",
+    "name": "Tri Photos",
     "slug": "tri-photos-scaffold",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -11,6 +11,7 @@
     },
     "android": {
       "package": "com.gemkodor.triphotos",
+      "versionCode": 2,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",

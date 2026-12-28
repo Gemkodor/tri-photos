@@ -1,6 +1,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { StyleSheet } from 'react-native';
+import type { FaceRegion } from '../lib/pixelAnalysis';
+import { AppState, StyleSheet } from 'react-native';
 import { WebView, WebViewMessageEvent } from 'react-native-webview';
 import {
   BLAZEFACE_JS_SOURCE,
@@ -27,7 +28,7 @@ const FACE_DETECTION_ENABLED = true;
 const FACE_MODEL_DIR = (FileSystem.cacheDirectory ?? '') + 'facemodel/';
 const FACE_MODEL_FILES = ['tf.min.js', 'blazeface.min.js'];
 /** Must match pixelAnalysis's sharpness render size - a face box found here is used directly against that image. */
-export const FACE_DETECT_SIZE = 220;
+export const FACE_DETECT_SIZE = 320;
 
 async function ensureFaceModelFiles(): Promise<void> {
   if (!FACE_DETECTION_ENABLED) return;
@@ -58,7 +59,7 @@ ${
 <script>
   var blurCanvas = document.getElementById('b');
   var blurCtx = blurCanvas.getContext('2d');
-  var BLUR_SIZE = ${FACE_DETECT_SIZE};
+
 
   var faceModel = null;
   var faceModelFailed = false;
@@ -144,83 +145,60 @@ ${
     });
   }
 
-  async function detectFaceRegion() {
+  async function detectFaces() {
     if (!faceModel) return null;
-    try {
-      var predictions = await withTimeout(faceModel.estimateFaces(blurCanvas, false), FACE_TIMEOUT_MS);
-      if (!predictions || predictions.length === 0) return null;
-      var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (var i = 0; i < predictions.length; i++) {
-        var p = predictions[i];
-        minX = Math.min(minX, p.topLeft[0]);
-        minY = Math.min(minY, p.topLeft[1]);
-        maxX = Math.max(maxX, p.bottomRight[0]);
-        maxY = Math.max(maxY, p.bottomRight[1]);
-      }
-      var padX = (maxX - minX) * 0.15;
-      var padY = (maxY - minY) * 0.15;
-      minX = Math.max(0, minX - padX);
-      minY = Math.max(0, minY - padY);
-      maxX = Math.min(BLUR_SIZE, maxX + padX);
-      maxY = Math.min(BLUR_SIZE, maxY + padY);
+    var predictions = await withTimeout(faceModel.estimateFaces(blurCanvas, false), FACE_TIMEOUT_MS);
+    if (!predictions) return null;
+    return predictions.map(function (p) {
+      var x = Math.max(0, Math.round(p.topLeft[0]));
+      var y = Math.max(0, Math.round(p.topLeft[1]));
       return {
-        x: Math.round(minX),
-        y: Math.round(minY),
-        w: Math.round(maxX - minX),
-        h: Math.round(maxY - minY),
+        x: x, y: y,
+        w: Math.min(blurCanvas.width, Math.round(p.bottomRight[0])) - x,
+        h: Math.min(blurCanvas.height, Math.round(p.bottomRight[1])) - y
       };
-    } catch (e) {
-      return null;
-    }
+    });
   }
 
   function handleDetect(id, base64) {
     var img = new Image();
     img.onload = async function () {
       try {
-        blurCtx.clearRect(0, 0, BLUR_SIZE, BLUR_SIZE);
-        blurCtx.drawImage(img, 0, 0, BLUR_SIZE, BLUR_SIZE);
-        var region = await detectFaceRegion();
-        post({ id: id, region: region });
+        blurCanvas.width = img.width;
+        blurCanvas.height = img.height;
+        blurCtx.drawImage(img, 0, 0);
+        post({ id: id, regions: await detectFaces() });
       } catch (e) {
-        post({ id: id, region: null, error: String(e) });
+        post({ id: id, regions: null, error: String(e) });
       }
     };
     img.onerror = function () {
-      post({ id: id, region: null, error: 'decode_failed' });
+      post({ id: id, regions: null, error: 'decode_failed' });
     };
     img.src = 'data:image/png;base64,' + base64;
   }
 
-  // The WebView's own onLoadEnd event is unreliable for source={{ html }}
-  // content on Android (a known react-native-webview issue) - so the page
-  // announces its own readiness instead of relying on that.
-  post({ ready: true });
   true;
 </script>
 </body>
 </html>
 `;
 
-export type FaceRegion = { x: number; y: number; w: number; h: number };
-
 type PendingEntry = {
-  resolve: (region: FaceRegion | null) => void;
+  resolve: (region: FaceRegion[] | null) => void;
   timeout: ReturnType<typeof setTimeout>;
 };
 
 export type HashWorkerHandle = {
   /**
    * Looks for a face in a base64-encoded PNG already resized to
-   * FACE_DETECT_SIZE x FACE_DETECT_SIZE. Never rejects and never hangs
+   * fit within FACE_DETECT_SIZE. Never rejects and never hangs
    * forever - resolves null (same as "no face found") if the WebView is
    * slow, paused (e.g. app backgrounded), or anything else goes wrong, so
    * the caller can always fall back to whole-image sharpness rather than
    * getting stuck waiting.
    */
-  detectFace: (base64Png: string) => Promise<FaceRegion | null>;
-  /** Why face detection did or didn't come up during this scan, for on-screen debugging. */
-  getFaceModelDiagnostic: () => string | null;
+  detectFace: (base64Png: string) => Promise<FaceRegion[] | null>;
 };
 
 /**
@@ -269,10 +247,18 @@ const HashWorker = forwardRef<HashWorkerHandle>((_props, ref) => {
 
   useImperativeHandle(ref, () => ({
     detectFace(base64Png: string) {
+      if (AppState.currentState === 'background' ||
+          (faceModelDiagnostic.current && faceModelDiagnostic.current !== 'ok')) {
+        return Promise.resolve(null);
+      }
       const id = nextId.current++;
-      return new Promise<FaceRegion | null>((resolve) => {
+      return new Promise<FaceRegion[] | null>((resolve) => {
         const timeout = setTimeout(() => {
           pending.current.delete(id);
+          queue.current = queue.current.filter((job) => job.id !== id);
+          // A background timeout must not disable every subsequent portrait
+          // when returning to the app. A late model-ready message can resume.
+          if (!readyRef.current) faceModelDiagnostic.current = 'détection interrompue';
           resolve(null);
         }, REQUEST_TIMEOUT_MS);
         pending.current.set(id, { resolve, timeout });
@@ -280,28 +266,21 @@ const HashWorker = forwardRef<HashWorkerHandle>((_props, ref) => {
         flushQueue();
       });
     },
-    getFaceModelDiagnostic() {
-      return faceModelDiagnostic.current;
-    },
   }));
 
   function handleMessage(event: WebViewMessageEvent) {
     try {
       const payload = JSON.parse(event.nativeEvent.data) as {
         id?: number;
-        ready?: boolean;
-        region?: FaceRegion | null;
+        regions?: FaceRegion[] | null;
         faceModelStatus?: 'ok' | 'failed';
         faceModelError?: string;
       };
-      if (payload.ready) {
-        readyRef.current = true;
-        flushQueue();
-        return;
-      }
       if (payload.faceModelStatus) {
         faceModelDiagnostic.current =
           payload.faceModelStatus === 'ok' ? 'ok' : (payload.faceModelError ?? 'échec inconnu');
+        readyRef.current = true;
+        flushQueue();
         return;
       }
       if (payload.id === undefined) return;
@@ -309,7 +288,7 @@ const HashWorker = forwardRef<HashWorkerHandle>((_props, ref) => {
       if (!entry) return;
       pending.current.delete(payload.id);
       clearTimeout(entry.timeout);
-      entry.resolve(payload.region ?? null);
+      entry.resolve(payload.regions ?? null);
     } catch {
       // Ignore malformed messages.
     }
@@ -329,12 +308,9 @@ const HashWorker = forwardRef<HashWorkerHandle>((_props, ref) => {
       allowFileAccess
       allowFileAccessFromFileURLs
       allowUniversalAccessFromFileURLs
-      onLoadEnd={() => {
-        readyRef.current = true;
-        flushQueue();
-      }}
       onRenderProcessGone={() => {
         readyRef.current = false;
+        faceModelDiagnostic.current = 'détection interrompue';
       }}
       onMessage={handleMessage}
       javaScriptEnabled

@@ -1,11 +1,11 @@
 import { Image } from 'expo-image';
 import React, { useRef, useState } from 'react';
 import {
-  Dimensions,
+  FlatList,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
   Pressable,
-  ScrollView,
+  useWindowDimensions,
   StyleSheet,
   Text,
   View,
@@ -104,18 +104,20 @@ function PhotoViewerContent({
   onToggleSecondaryAction,
   secondaryActionKind = 'move',
 }: Props) {
-  const { width } = Dimensions.get('window');
+  const { width } = useWindowDimensions();
   const insets = useSafeAreaInsets();
-  const scrollRef = useRef<ScrollView>(null);
-  const [index, setIndex] = useState(initialIndex);
+  const scrollRef = useRef<FlatList<HashedPhoto>>(null);
+  const start = Math.max(0, Math.min(initialIndex, photos.length - 1));
+  const [index, setIndex] = useState(start);
 
   function handleScrollEnd(event: NativeSyntheticEvent<NativeScrollEvent>) {
-    setIndex(Math.round(event.nativeEvent.contentOffset.x / width));
+    const page = Math.round(event.nativeEvent.contentOffset.x / width);
+    setIndex(Math.min(photos.length - 1, Math.max(0, page)));
   }
 
   function goTo(nextIndex: number) {
     if (nextIndex < 0 || nextIndex >= photos.length) return;
-    scrollRef.current?.scrollTo({ x: nextIndex * width, animated: true });
+    scrollRef.current?.scrollToIndex({ index: nextIndex, animated: true });
     setIndex(nextIndex);
   }
 
@@ -152,7 +154,7 @@ function PhotoViewerContent({
                   ‹
                 </Text>
               </Pressable>
-              <Text style={styles.groupLabelText}>{groupLabel}</Text>
+              <Text style={styles.groupLabelText} numberOfLines={1}>{groupLabel}</Text>
               <Pressable onPress={onNextGroup} disabled={!hasNextGroup} hitSlop={10}>
                 <Text
                   style={[styles.groupNavArrow, !hasNextGroup && styles.navButtonTextDisabled]}
@@ -208,17 +210,23 @@ function PhotoViewerContent({
         Photo {index + 1} / {photos.length}
       </Text>
 
-      <ScrollView
+      <FlatList
+        key={width}
         ref={scrollRef}
+        data={photos}
+        keyExtractor={(p) => p.uri}
+        getItemLayout={(_, i) => ({ length: width, offset: width * i, index: i })}
+        initialScrollIndex={index}
+        initialNumToRender={3}
+        maxToRenderPerBatch={3}
+        windowSize={5}
         horizontal
         pagingEnabled
         showsHorizontalScrollIndicator={false}
         onMomentumScrollEnd={handleScrollEnd}
-        contentOffset={{ x: initialIndex * width, y: 0 }}
         style={styles.pager}
-      >
-        {photos.map((p) => (
-          <View key={p.uri} style={[styles.page, { width }]}>
+        renderItem={({ item: p }) => (
+          <View style={[styles.page, { width }]}>
             <Image
               source={{ uri: p.uri }}
               recyclingKey={p.uri}
@@ -227,8 +235,8 @@ function PhotoViewerContent({
               contentFit="contain"
             />
           </View>
-        ))}
-      </ScrollView>
+        )}
+      />
 
       {photos.length > 1 && (
         <>
@@ -256,17 +264,19 @@ function PhotoViewerContent({
       )}
 
       <View style={styles.infoPanel}>
-        {showGroupControls && index === 0 && <Text style={styles.starReason}>★ {starReason}</Text>}
-        {isBlurry && <Text style={styles.blurReason}>🌫 Cette photo semble floue.</Text>}
+        {!!starReason && index === 0 && <Text style={styles.starReason}>★ {starReason}</Text>}
+        {isBlurry && <Text style={styles.blurReason}>
+          {photo.facesFound ? '🌫 Un visage semble flou.' : '🌫 Cette photo semble floue.'}
+        </Text>}
+        {!!photo.folderPath && (
+          <Text style={styles.folderPath} numberOfLines={2} ellipsizeMode="head">
+            📁 {photo.folderPath}
+          </Text>
+        )}
         <Text style={styles.infoLine} numberOfLines={1}>
           {photo.name}
         </Text>
         <View style={styles.infoRow}>
-          {photo.folderPath ? (
-            <Text style={styles.infoDetail} numberOfLines={1}>
-              📁 {photo.folderPath}
-            </Text>
-          ) : null}
           {photo.width && photo.height ? (
             <Text style={styles.infoDetail}>
               🖼 {photo.width} × {photo.height}
@@ -275,9 +285,13 @@ function PhotoViewerContent({
           {photo.sizeBytes != null ? (
             <Text style={styles.infoDetail}>💾 {formatBytes(photo.sizeBytes)}</Text>
           ) : null}
-          <Text style={styles.infoDetail}>
-            🔎 netteté : {Math.round(photo.sharpness)} ({photo.facesFound ? 'visage' : 'photo'})
-          </Text>
+          {(photo.faceCount !== undefined || photo.sharpness > 0) && (
+            <Text style={styles.infoDetail}>
+              {photo.facesFound
+                ? (photo.faceCount ?? 1) > 1 ? 'Visage le moins net' : 'Visage'
+                : 'Photo entière'} · {Math.round(photo.sharpness)}
+            </Text>
+          )}
         </View>
       </View>
 
@@ -415,6 +429,7 @@ const styles = StyleSheet.create({
   },
   groupNavRow: {
     flexDirection: 'row',
+    flexShrink: 1,
     alignItems: 'center',
   },
   groupNavArrow: {
@@ -424,6 +439,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
   },
   groupLabelText: {
+    flexShrink: 1,
     color: '#fff',
     fontSize: 15,
     fontWeight: '700',
@@ -441,9 +457,16 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   page: {
-    flex: 1,
+    height: '100%',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  folderPath: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '600',
+    textAlign: 'center',
+    marginBottom: 4,
   },
   fullImage: {
     width: '100%',

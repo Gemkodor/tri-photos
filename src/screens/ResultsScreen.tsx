@@ -3,12 +3,15 @@ import { Image } from 'expo-image';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  useWindowDimensions,
   FlatList,
   Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import FolderDestinationModal from '../components/FolderDestinationModal';
@@ -55,7 +58,7 @@ type Props = {
   reviewedGroupKeys: Set<string>;
   onChangeSimilarity: (threshold: number) => void;
   onToggleSelect: (uri: string) => void;
-  onSelectExceptBest: (uris: string[]) => void;
+  onSelectExceptBest: (uris: string[], protectedUris?: string[]) => void;
   onMarkGroupReviewed: (key: string) => void;
   onDeleteSelected: () => void;
   /** Jette an explicit list of photos (with its own confirmation), regardless of `selected`. */
@@ -64,10 +67,10 @@ type Props = {
   onOpenTrash: () => void;
   onSwitchMode: (mode: SortMode) => void;
   onFinishSorting: () => void;
-  /** Debug: why face detection did or didn't come up during the last scan. */
-  faceModelDiagnostic: string | null;
+  skipped: string[];
   /** "moments" only: moves one or more photos into another moment group, or 'new' for a fresh group together. */
   onMoveMomentPhotos: (photoUris: string[], targetGroupId: string | 'new') => void;
+  onRenameMoment: (groupId: string, title: string) => void;
   /** "moments" only: nudges a group up or down in the list. */
   onMoveMomentGroup: (groupId: string, direction: 'up' | 'down') => void;
   /** "moments": puts a photo right before another one in its moment (null = at the end). */
@@ -112,10 +115,36 @@ type Props = {
   onSeedSecondaryAction: (uris: string[]) => void;
 };
 
-/** Last folder of a path like "Pictures/Vacances/Plage" -> "Plage", short enough to show under a thumbnail. */
-function shortFolderName(folderPath: string): string {
-  const parts = folderPath.split('/').filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1] : '(dossier racine)';
+function PhotoGrid({ photos, header, renderPhoto }: {
+  photos: HashedPhoto[];
+  header: React.ReactElement;
+  renderPhoto: (photo: HashedPhoto, index: number) => React.ReactElement;
+}) {
+  const { width } = useWindowDimensions();
+  const columns = Math.max(1, Math.floor((width - 24) / (THUMB_SIZE + 10)));
+  return (
+    <FlatList
+      key={columns}
+      data={photos}
+      keyExtractor={(photo) => photo.uri}
+      numColumns={columns}
+      initialNumToRender={5}
+      maxToRenderPerBatch={4}
+      windowSize={5}
+      ListHeaderComponent={header}
+      contentContainerStyle={styles.gridContent}
+      columnWrapperStyle={columns > 1 ? styles.gridRow : undefined}
+      renderItem={({ item, index }) => renderPhoto(item, index)}
+    />
+  );
+}
+
+function FolderLabel({ photo }: { photo: HashedPhoto }) {
+  return (
+    <Text style={styles.thumbFolder} numberOfLines={2} ellipsizeMode="head">
+      {photo.folderPath || 'Dossier racine'}
+    </Text>
+  );
 }
 
 function GroupPill({
@@ -171,8 +200,9 @@ export default function ResultsScreen({
   onOpenTrash,
   onSwitchMode,
   onFinishSorting,
-  faceModelDiagnostic,
+  skipped,
   onMoveMomentPhotos,
+  onRenameMoment,
   onMoveMomentGroup,
   onReorderMomentPhoto,
   onMoveMomentGroupTo,
@@ -218,6 +248,7 @@ export default function ResultsScreen({
   // the "choose a group" picker is currently open for them.
   const [moveSelection, setMoveSelection] = useState<Set<string>>(new Set());
   const [movePickerOpen, setMovePickerOpen] = useState(false);
+  const [editingTitle, setEditingTitle] = useState<{ id: string; title: string } | null>(null);
   // "moments": quick reorder of one moment's photos (tap the photo to move,
   // then the one it should go in front of), the "place this moment..."
   // picker, and the similarity-grouping dialog (one moment, or 'all').
@@ -288,7 +319,7 @@ export default function ResultsScreen({
     mode === 'album'
       ? momentGroups.length > 0
         ? partSteps('moments')
-        : partSteps('final')
+        : partSteps('album')
       : partSteps(mode);
 
   // Blur is judged two ways: relative to a photo's own group (catches a
@@ -355,17 +386,29 @@ export default function ResultsScreen({
     () => groups.reduce((sum, g) => sum + g.photos.filter((p) => keptUris.has(p.uri)).length, 0),
     [groups, keptUris]
   );
+  const sourceFolders = useMemo(
+    () => [...new Set(allPhotos.map((p) => p.folderPath))].sort((a, b) => a.localeCompare(b, 'fr', { numeric: true })),
+    [allPhotos]
+  );
+  const [albumFolder, setAlbumFolder] = useState<string | null>(null);
+  const activeFolder = sourceFolders.length > 1 && albumFolder !== null && sourceFolders.includes(albumFolder)
+    ? albumFolder : null;
+  const faceChecksSkipped = useMemo(() => allPhotos.filter((p) => p.faceCheckSkipped).length, [allPhotos]);
+
+  // Keep the moment order stable across steps. Ticking a photo should not
+  // trigger another full sort of the album.
+  const orderedPhotos = useMemo(() => sortByMomentOrder(allPhotos), [allPhotos, momentOrderIndex]);
   const albumGridPhotos = useMemo(() => {
-    const base = mode === 'album' ? sortByMomentOrder(allPhotos) : allPhotos;
-    return showOnlyAlbum ? base.filter((p) => albumUris.has(p.uri)) : base;
-  }, [allPhotos, mode, momentOrderIndex, albumUris, showOnlyAlbum]);
-  // "déplacer"/"copier vers un dossier": every photo still in this
-  // analysis, regardless of which step it's normally organized under -
-  // moment order when one exists, same as the album.
-  const secondaryModePhotos = useMemo(() => sortByMomentOrder(allPhotos), [allPhotos, momentOrderIndex]);
+    if (showOnlyAlbum && albumUris.size) return orderedPhotos.filter((p) => albumUris.has(p.uri));
+    return activeFolder === null ? orderedPhotos : orderedPhotos.filter((p) => p.folderPath === activeFolder);
+  }, [orderedPhotos, activeFolder, albumUris, showOnlyAlbum]);
+  useEffect(() => {
+    if (!albumUris.size) setShowOnlyAlbum(false);
+  }, [albumUris.size]);
+  const secondaryModePhotos = orderedPhotos;
 
   function isBlurry(photo: HashedPhoto): boolean {
-    return isBlurryPhoto(photo, groupByUri.get(photo.uri) ?? null, sharpnessBaseline);
+    return blurryUris.has(photo.uri);
   }
 
   type PhotoStatus = 'keep' | 'later' | 'trash' | 'undecided';
@@ -383,7 +426,10 @@ export default function ResultsScreen({
     return 'undecided';
   }
 
-  const reviewedCount = groups.filter((g) => reviewedGroupKeys.has(groupKey(g))).length;
+  const reviewedCount = useMemo(
+    () => groups.filter((g) => reviewedGroupKeys.has(groupKey(g))).length,
+    [groups, reviewedGroupKeys]
+  );
   const visibleGroups = useMemo(() => {
     const base = showReviewed ? groups : groups.filter((g) => !reviewedGroupKeys.has(groupKey(g)));
     // Duplicates only, ordered in three tiers: groups spread across
@@ -536,7 +582,7 @@ export default function ResultsScreen({
         if (!kept.has(p.uri)) toTrash.push(p.uri);
       });
     });
-    onSelectExceptBest(toTrash);
+    onSelectExceptBest(toTrash, [...kept]);
     exitKeepMode();
   }
 
@@ -581,7 +627,7 @@ export default function ResultsScreen({
   })();
 
   return (
-    <View style={styles.container}>
+    <View style={styles.container} pointerEvents={albumExporting || secondaryActionRunning || deleting ? 'none' : 'auto'}>
       <View style={styles.header}>
         <View style={styles.headerTopRow}>
           <Pressable onPress={onBack} hitSlop={12}>
@@ -636,15 +682,38 @@ export default function ResultsScreen({
             {thresholdToPercent(closestPair.distance)}% pareilles)
           </Text>
         )}
-        {mode !== 'duplicates' && (
-          <Text style={styles.closestPairHint}>
-            Reconnaissance de visages :{' '}
-            {faceModelDiagnostic === null
-              ? 'en cours...'
-              : faceModelDiagnostic === 'ok'
-                ? 'ok'
-                : `échec (${faceModelDiagnostic})`}
+        {sourceFolders.length === 1 && (
+          <Text style={styles.sourcePath} numberOfLines={2} ellipsizeMode="head">
+            📁 {sourceFolders[0] || 'Dossier racine'}
           </Text>
+        )}
+        {sourceFolders.length > 1 && (
+          mode === 'album' && !showSecondaryScreen ? (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.folderRow}>
+              {[null, ...sourceFolders].map((path) => (
+                <Pressable key={path ?? '/'} style={[styles.folderChip, activeFolder === path && styles.folderChipOn]}
+                  onPress={() => { setShowOnlyAlbum(false); setAlbumFolder(path); }}>
+                  <Text style={[styles.folderLabel, activeFolder === path && styles.folderLabelOn]}>
+                    {path === null ? 'Tous les dossiers' : path || 'Dossier racine'}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          ) : (
+            <Text style={styles.sourcePath}>📁 {sourceFolders.length} dossiers</Text>
+          )
+        )}
+        {skipped.length > 0 && (
+          <Pressable onPress={() => Alert.alert('Non analysés', skipped.slice(0, 12).join('\n') +
+            (skipped.length > 12 ? '\n… et ' + (skipped.length - 12) + ' autres' : ''))}>
+            <Text style={styles.scanWarning}>⚠ {skipped.length} élément{skipped.length > 1 ? 's' : ''} non analysé{skipped.length > 1 ? 's' : ''} · Voir le détail</Text>
+          </Pressable>
+        )}
+        {mode !== 'duplicates' && faceChecksSkipped > 0 && (
+          <Pressable onPress={() => Alert.alert('Visages non vérifiés',
+            'La netteté a été mesurée sur la photo entière pour ces images. Pour vérifier les visages, relance le tri en gardant l’application ouverte.')}>
+            <Text style={styles.scanWarning}>Visages non vérifiés sur {faceChecksSkipped} photo{faceChecksSkipped > 1 ? 's' : ''} · Détails</Text>
+          </Pressable>
         )}
         {hasGroups && reviewedCount > 0 && (
           <Pressable onPress={() => setShowReviewed((v) => !v)} hitSlop={8}>
@@ -668,69 +737,75 @@ export default function ResultsScreen({
               <Text style={styles.emptyText}>Il n'y a plus de photo dans ce dossier.</Text>
             </View>
           ) : (
-            <ScrollView contentContainerStyle={styles.list}>
-              <Text style={styles.instructions}>
-                {secondaryMode === 'move'
-                  ? "Touche les photos à déplacer vers un autre dossier - pratique si tu remarques que certaines sont mal placées."
-                  : 'Touche les photos à copier vers un autre dossier.'}{' '}
-                Touche la loupe pour voir en grand.
-              </Text>
-              <View style={styles.bulkActionsRow}>
-                <Pressable
-                  style={styles.selectAllButton}
-                  onPress={() => {
-                    setShowSecondaryScreen(false);
-                    setSecondaryMode(null);
-                  }}
-                >
-                  <Text style={styles.selectAllButtonText}>✕ Annuler</Text>
-                </Pressable>
-              </View>
-              <View style={styles.blurGrid}>
-                {secondaryModePhotos.map((photo, index) => {
-                  const isMarked = secondaryActionUris.has(photo.uri);
-                  return (
+            <PhotoGrid
+              key="secondaryModePhotos"
+              photos={secondaryModePhotos}
+              header={
+                <>
+                  <Text style={styles.instructions}>
+                    {secondaryMode === 'move'
+                      ? "Touche les photos à déplacer vers un autre dossier - pratique si tu remarques que certaines sont mal placées."
+                      : 'Touche les photos à copier vers un autre dossier.'}{' '}
+                    Touche la loupe pour voir en grand.
+                  </Text>
+                  <View style={styles.bulkActionsRow}>
                     <Pressable
-                      key={photo.uri}
-                      style={styles.blurGridItem}
-                      onPress={() => onToggleSecondaryAction(photo.uri)}
+                      style={styles.selectAllButton}
+                      onPress={() => {
+                        setShowSecondaryScreen(false);
+                        setSecondaryMode(null);
+                        onSeedSecondaryAction([]);
+                      }}
                     >
-                      <Image
-                        source={{ uri: photo.uri }}
-                        recyclingKey={photo.uri}
-                      cachePolicy="memory-disk"
-                        style={[
-                          styles.thumb,
-                          styles.thumbWithBorderSlot,
-                          isMarked && styles.thumbAlbumSelected,
-                        ]}
-                        contentFit="cover"
-                      />
-                      {isMarked && (
-                        <View style={styles.albumBadge}>
-                          <Text style={styles.albumBadgeText}>
-                            {secondaryMode === 'move' ? '📦' : '📄'}
-                          </Text>
-                        </View>
-                      )}
-                      <Pressable
-                        style={styles.magnifyBadge}
-                        hitSlop={8}
-                        onPress={() =>
-                          openFlatViewer(
-                            secondaryModePhotos,
-                            index,
-                            secondaryMode === 'move' ? 'Déplacer vers un dossier' : 'Copier vers un dossier'
-                          )
-                        }
-                      >
-                        <Text style={styles.magnifyBadgeText}>🔍</Text>
-                      </Pressable>
+                      <Text style={styles.selectAllButtonText}>✕ Annuler</Text>
                     </Pressable>
-                  );
-                })}
-              </View>
-            </ScrollView>
+                  </View>
+                </>
+              }
+              renderPhoto={(photo, index) => {
+                const isMarked = secondaryActionUris.has(photo.uri);
+                return (
+                  <Pressable
+                    key={photo.uri}
+                    style={styles.blurGridItem}
+                    onPress={() => onToggleSecondaryAction(photo.uri)}
+                  >
+                    <Image
+                      source={{ uri: photo.uri }}
+                      recyclingKey={photo.uri}
+                      cachePolicy="memory-disk"
+                      style={[
+                        styles.thumb,
+                        styles.thumbWithBorderSlot,
+                        isMarked && styles.thumbAlbumSelected,
+                      ]}
+                      contentFit="cover"
+                    />
+                    {isMarked && (
+                      <View style={styles.albumBadge}>
+                        <Text style={styles.albumBadgeText}>
+                          {secondaryMode === 'move' ? '📦' : '📄'}
+                        </Text>
+                      </View>
+                    )}
+                    <Pressable
+                      style={styles.magnifyBadge}
+                      hitSlop={8}
+                      onPress={() =>
+                        openFlatViewer(
+                          secondaryModePhotos,
+                          index,
+                          secondaryMode === 'move' ? 'Déplacer vers un dossier' : 'Copier vers un dossier'
+                        )
+                      }
+                    >
+                      <Text style={styles.magnifyBadgeText}>🔍</Text>
+                    </Pressable>
+                    <FolderLabel photo={photo} />
+                  </Pressable>
+                );
+              }}
+            />
           )}
           {allPhotos.length > 0 && (
             <View style={styles.bottomBar}>
@@ -812,95 +887,100 @@ export default function ResultsScreen({
             <Text style={styles.emptyText}>Il n'y a plus de photo dans ce dossier.</Text>
           </View>
         ) : (
-          <ScrollView contentContainerStyle={styles.list}>
-            <Text style={styles.instructions}>
-              Toutes les photos qui restent dans le dossier analysé (hors corbeille) - les floues
-              restent grisées. Touche une photo pour la sélectionner à jeter, ou la loupe pour la
-              voir en grand.
-            </Text>
-            <View style={styles.bulkActionsRow}>
-              <Pressable
-                style={styles.selectAllButton}
-                onPress={() =>
-                  onSelectExceptBest(allPhotos.filter(isBlurry).map((p) => p.uri))
-                }
-              >
-                <Text style={styles.selectAllButtonText}>🌫 Toutes les photos floues</Text>
-              </Pressable>
-              {nextMode && (
-                <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
-                  <Text style={styles.selectAllButtonText}>
-                    ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
-                  </Text>
-                </Pressable>
-              )}
-              <Pressable style={styles.finishButton} onPress={onFinishSorting}>
-                <Text style={styles.finishButtonText}>✅ Terminer le tri</Text>
-              </Pressable>
-            </View>
-            <View style={styles.blurGrid}>
-              {allPhotos.map((photo, index) => {
-                const isSelected = selected.has(photo.uri);
-                const photoIsBlurry = isBlurry(photo);
-                return (
+          <PhotoGrid
+            key="orderedPhotos"
+            photos={orderedPhotos}
+            header={
+              <>
+                <Text style={styles.instructions}>
+                  Toutes les photos qui restent dans le dossier analysé (hors corbeille) - les floues
+                  restent grisées. Touche une photo pour la sélectionner à jeter, ou la loupe pour la
+                  voir en grand.
+                </Text>
+                <View style={styles.bulkActionsRow}>
                   <Pressable
-                    key={photo.uri}
-                    style={styles.blurGridItem}
-                    onPress={() => onToggleSelect(photo.uri)}
+                    style={styles.selectAllButton}
+                    onPress={() =>
+                      onSelectExceptBest(allPhotos.filter(isBlurry).map((p) => p.uri))
+                    }
                   >
-                    <Image
-                      source={{ uri: photo.uri }}
-                      recyclingKey={photo.uri}
-                      cachePolicy="memory-disk"
-                      style={[
-                        styles.thumb,
-                        !isSelected && photoIsBlurry && styles.thumbBlurry,
-                        isSelected && styles.thumbSelected,
-                      ]}
-                      contentFit="cover"
-                    />
-                    {isSelected ? (
-                      <View style={styles.trashBadge}>
-                        <Text style={styles.trashBadgeText}>🗑</Text>
-                      </View>
-                    ) : (
-                      photoIsBlurry && (
-                        <View style={styles.blurBadge}>
-                          <Text style={styles.blurBadgeText}>🌫 flou</Text>
-                        </View>
-                      )
-                    )}
-                    {mode === 'momentsFinal' && (
-                      <Pressable
-                        style={styles.favHeart}
-                        hitSlop={6}
-                        onPress={() => onToggleFavorite(photo.uri)}
-                      >
-                        <Text
-                          style={[
-                            styles.favHeartText,
-                            favoriteUris.has(photo.uri) && styles.favHeartTextOn,
-                          ]}
-                        >
-                          {favoriteUris.has(photo.uri) ? '♥' : '♡'}
-                        </Text>
-                      </Pressable>
-                    )}
-                    <Pressable
-                      style={styles.magnifyBadge}
-                      hitSlop={8}
-                      onPress={() => openFlatViewer(allPhotos, index, 'Toutes les photos')}
-                    >
-                      <Text style={styles.magnifyBadgeText}>🔍</Text>
-                    </Pressable>
-                    <Text style={styles.thumbSize} numberOfLines={1}>
-                      {formatBytes(photo.sizeBytes)}
-                    </Text>
+                    <Text style={styles.selectAllButtonText}>🌫 Toutes les photos floues</Text>
                   </Pressable>
-                );
-              })}
-            </View>
-          </ScrollView>
+                  {nextMode && (
+                    <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
+                      <Text style={styles.selectAllButtonText}>
+                        ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
+                      </Text>
+                    </Pressable>
+                  )}
+                  <Pressable style={styles.finishButton} onPress={onFinishSorting}>
+                    <Text style={styles.finishButtonText}>✅ Terminer le tri</Text>
+                  </Pressable>
+                </View>
+              </>
+            }
+            renderPhoto={(photo, index) => {
+              const isSelected = selected.has(photo.uri);
+              const photoIsBlurry = isBlurry(photo);
+              return (
+                <Pressable
+                  key={photo.uri}
+                  style={styles.blurGridItem}
+                  onPress={() => onToggleSelect(photo.uri)}
+                >
+                  <Image
+                    source={{ uri: photo.uri }}
+                    recyclingKey={photo.uri}
+                    cachePolicy="memory-disk"
+                    style={[
+                      styles.thumb,
+                      !isSelected && photoIsBlurry && styles.thumbBlurry,
+                      isSelected && styles.thumbSelected,
+                    ]}
+                    contentFit="cover"
+                  />
+                  {isSelected ? (
+                    <View style={styles.trashBadge}>
+                      <Text style={styles.trashBadgeText}>🗑</Text>
+                    </View>
+                  ) : (
+                    photoIsBlurry && (
+                      <View style={styles.blurBadge}>
+                        <Text style={styles.blurBadgeText}>🌫 flou</Text>
+                      </View>
+                    )
+                  )}
+                  {mode === 'momentsFinal' && (
+                    <Pressable
+                      style={styles.favHeart}
+                      hitSlop={6}
+                      onPress={() => onToggleFavorite(photo.uri)}
+                    >
+                      <Text
+                        style={[
+                          styles.favHeartText,
+                          favoriteUris.has(photo.uri) && styles.favHeartTextOn,
+                        ]}
+                      >
+                        {favoriteUris.has(photo.uri) ? '♥' : '♡'}
+                      </Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    style={styles.magnifyBadge}
+                    hitSlop={8}
+                    onPress={() => openFlatViewer(orderedPhotos, index, 'Toutes les photos')}
+                  >
+                    <Text style={styles.magnifyBadgeText}>🔍</Text>
+                  </Pressable>
+                  <Text style={styles.thumbSize} numberOfLines={1}>
+                    {formatBytes(photo.sizeBytes)}
+                  </Text>
+                  {sourceFolders.length > 1 && <FolderLabel photo={photo} />}
+                </Pressable>
+              );
+            }}
+          />
         )
       ) : mode === 'blurry' ? (
         standaloneBlurryPhotos.length === 0 ? (
@@ -919,62 +999,66 @@ export default function ResultsScreen({
             )}
           </View>
         ) : (
-          <ScrollView contentContainerStyle={styles.list}>
-            <Text style={styles.instructions}>
-              Ces photos semblent floues mais n'ont pas de photo semblable à côté pour comparer.
-              Touche une photo pour la sélectionner à jeter, ou la loupe pour la voir en grand.
-            </Text>
-            <View style={styles.bulkActionsRow}>
-              <Pressable
-                style={styles.selectAllButton}
-                onPress={() => onSelectExceptBest(standaloneBlurryPhotos.map((p) => p.uri))}
-              >
-                <Text style={styles.selectAllButtonText}>🌫 Toutes les sélectionner</Text>
-              </Pressable>
-              {nextMode && (
-                <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
-                  <Text style={styles.selectAllButtonText}>
-                    ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
+          <PhotoGrid
+            key="standaloneBlurryPhotos"
+            photos={standaloneBlurryPhotos}
+            header={
+              <>
+                <Text style={styles.instructions}>
+                  Ces photos semblent floues mais n'ont pas de photo semblable à côté pour comparer.
+                  Touche une photo pour la sélectionner à jeter, ou la loupe pour la voir en grand.
+                </Text>
+                <View style={styles.bulkActionsRow}>
+                  <Pressable
+                    style={styles.selectAllButton}
+                    onPress={() => onSelectExceptBest(standaloneBlurryPhotos.map((p) => p.uri))}
+                  >
+                    <Text style={styles.selectAllButtonText}>🌫 Toutes les sélectionner</Text>
+                  </Pressable>
+                  {nextMode && (
+                    <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
+                      <Text style={styles.selectAllButtonText}>
+                        ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              </>
+            }
+            renderPhoto={(photo, index) => {
+              const isSelected = selected.has(photo.uri);
+              return (
+                <Pressable
+                  key={photo.uri}
+                  style={styles.blurGridItem}
+                  onPress={() => onToggleSelect(photo.uri)}
+                >
+                  <Image
+                    source={{ uri: photo.uri }}
+                    recyclingKey={photo.uri}
+                    cachePolicy="memory-disk"
+                    style={[styles.thumb, styles.thumbBlurry, isSelected && styles.thumbSelected]}
+                    contentFit="cover"
+                  />
+                  {isSelected && (
+                    <View style={styles.trashBadge}>
+                      <Text style={styles.trashBadgeText}>🗑</Text>
+                    </View>
+                  )}
+                  <Pressable
+                    style={styles.magnifyBadge}
+                    hitSlop={8}
+                    onPress={() => openFlatViewer(standaloneBlurryPhotos, index, 'Photos floues sans groupe')}
+                  >
+                    <Text style={styles.magnifyBadgeText}>🔍</Text>
+                  </Pressable>
+                  <Text style={styles.thumbSize} numberOfLines={1}>
+                    net. {Math.round(photo.sharpness)} ({photo.facesFound ? 'visage' : 'photo'})
                   </Text>
                 </Pressable>
-              )}
-            </View>
-            <View style={styles.blurGrid}>
-              {standaloneBlurryPhotos.map((photo, index) => {
-                const isSelected = selected.has(photo.uri);
-                return (
-                  <Pressable
-                    key={photo.uri}
-                    style={styles.blurGridItem}
-                    onPress={() => onToggleSelect(photo.uri)}
-                  >
-                    <Image
-                      source={{ uri: photo.uri }}
-                      recyclingKey={photo.uri}
-                      cachePolicy="memory-disk"
-                      style={[styles.thumb, styles.thumbBlurry, isSelected && styles.thumbSelected]}
-                      contentFit="cover"
-                    />
-                    {isSelected && (
-                      <View style={styles.trashBadge}>
-                        <Text style={styles.trashBadgeText}>🗑</Text>
-                      </View>
-                    )}
-                    <Pressable
-                      style={styles.magnifyBadge}
-                      hitSlop={8}
-                      onPress={() => openFlatViewer(standaloneBlurryPhotos, index, 'Photos floues sans groupe')}
-                    >
-                      <Text style={styles.magnifyBadgeText}>🔍</Text>
-                    </Pressable>
-                    <Text style={styles.thumbSize} numberOfLines={1}>
-                      net. {Math.round(photo.sharpness)} ({photo.facesFound ? 'visage' : 'photo'})
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </ScrollView>
+              );
+            }}
+          />
         )
       ) : mode === 'decide' ? (
         allPhotos.length === 0 ? (
@@ -1006,105 +1090,109 @@ export default function ResultsScreen({
             )}
           </View>
         ) : (
-          <ScrollView contentContainerStyle={styles.list}>
-            <Text style={styles.instructions}>
-              Pour chaque photo : ❤️ à garder, 🕐 à revoir plus tard, ou 🗑 à la poubelle. Une photo
-              gardée disparaît de la liste, comme un groupe marqué vu. Touche la loupe pour voir en
-              grand.
-            </Text>
-            <View style={styles.bulkActionsRow}>
-              {decideKeptCount > 0 && (
-                <Pressable
-                  style={styles.selectAllButton}
-                  onPress={() => setShowKeptPhotos((v) => !v)}
-                >
-                  <Text style={styles.selectAllButtonText}>
-                    {decideKeptCount} gardée{decideKeptCount > 1 ? 's' : ''} ·{' '}
-                    {showKeptPhotos ? 'masquer' : 'afficher'}
-                  </Text>
-                </Pressable>
-              )}
-              {nextMode && (
-                <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
-                  <Text style={styles.selectAllButtonText}>
-                    ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
-            <View style={styles.blurGrid}>
-              {decideVisiblePhotos.map((photo, index) => {
-                const status = photoStatus(photo.uri);
-                const photoIsBlurry = isBlurry(photo);
-                return (
-                  <View key={photo.uri} style={styles.blurGridItem}>
-                    <Image
-                      source={{ uri: photo.uri }}
-                      recyclingKey={photo.uri}
-                      cachePolicy="memory-disk"
-                      style={[
-                        styles.thumb,
-                        photoIsBlurry &&
-                          status !== 'trash' &&
-                          status !== 'later' &&
-                          styles.thumbBlurry,
-                        status === 'trash' && styles.thumbSelected,
-                        status === 'later' && styles.thumbLater,
-                      ]}
-                      contentFit="cover"
-                    />
-                    {status === 'trash' ? (
-                      <View style={styles.trashBadge}>
-                        <Text style={styles.trashBadgeText}>🗑</Text>
-                      </View>
-                    ) : status === 'later' ? (
-                      <View style={styles.laterBadge}>
-                        <Text style={styles.laterBadgeText}>🕐 plus tard</Text>
-                      </View>
-                    ) : (
-                      photoIsBlurry && (
-                        <View style={styles.blurBadge}>
-                          <Text style={styles.blurBadgeText}>🌫 flou</Text>
-                        </View>
-                      )
-                    )}
+          <PhotoGrid
+            key="decideVisiblePhotos"
+            photos={decideVisiblePhotos}
+            header={
+              <>
+                <Text style={styles.instructions}>
+                  Pour chaque photo : ❤️ à garder, 🕐 à revoir plus tard, ou 🗑 à la poubelle. Une photo
+                  gardée disparaît de la liste, comme un groupe marqué vu. Touche la loupe pour voir en
+                  grand.
+                </Text>
+                <View style={styles.bulkActionsRow}>
+                  {decideKeptCount > 0 && (
                     <Pressable
-                      style={styles.magnifyBadge}
-                      hitSlop={8}
-                      onPress={() =>
-                        openFlatViewer(decideVisiblePhotos, index, 'Garder, plus tard ou poubelle')
-                      }
+                      style={styles.selectAllButton}
+                      onPress={() => setShowKeptPhotos((v) => !v)}
                     >
-                      <Text style={styles.magnifyBadgeText}>🔍</Text>
+                      <Text style={styles.selectAllButtonText}>
+                        {decideKeptCount} gardée{decideKeptCount > 1 ? 's' : ''} ·{' '}
+                        {showKeptPhotos ? 'masquer' : 'afficher'}
+                      </Text>
                     </Pressable>
-                    <View style={styles.statusRow}>
-                      <Pressable
-                        style={[styles.statusButton, status === 'keep' && styles.statusButtonActiveKeep]}
-                        hitSlop={4}
-                        onPress={() => onSetPhotoStatus(photo.uri, 'keep')}
-                      >
-                        <Text style={styles.statusButtonText}>❤️</Text>
-                      </Pressable>
-                      <Pressable
-                        style={[styles.statusButton, status === 'later' && styles.statusButtonActiveLater]}
-                        hitSlop={4}
-                        onPress={() => onSetPhotoStatus(photo.uri, 'later')}
-                      >
-                        <Text style={styles.statusButtonText}>🕐</Text>
-                      </Pressable>
-                      <Pressable
-                        style={[styles.statusButton, status === 'trash' && styles.statusButtonActiveTrash]}
-                        hitSlop={4}
-                        onPress={() => onSetPhotoStatus(photo.uri, 'trash')}
-                      >
-                        <Text style={styles.statusButtonText}>🗑</Text>
-                      </Pressable>
+                  )}
+                  {nextMode && (
+                    <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
+                      <Text style={styles.selectAllButtonText}>
+                        ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              </>
+            }
+            renderPhoto={(photo, index) => {
+              const status = photoStatus(photo.uri);
+              const photoIsBlurry = isBlurry(photo);
+              return (
+                <View key={photo.uri} style={styles.blurGridItem}>
+                  <Image
+                    source={{ uri: photo.uri }}
+                    recyclingKey={photo.uri}
+                    cachePolicy="memory-disk"
+                    style={[
+                      styles.thumb,
+                      photoIsBlurry &&
+                        status !== 'trash' &&
+                        status !== 'later' &&
+                        styles.thumbBlurry,
+                      status === 'trash' && styles.thumbSelected,
+                      status === 'later' && styles.thumbLater,
+                    ]}
+                    contentFit="cover"
+                  />
+                  {status === 'trash' ? (
+                    <View style={styles.trashBadge}>
+                      <Text style={styles.trashBadgeText}>🗑</Text>
                     </View>
+                  ) : status === 'later' ? (
+                    <View style={styles.laterBadge}>
+                      <Text style={styles.laterBadgeText}>🕐 plus tard</Text>
+                    </View>
+                  ) : (
+                    photoIsBlurry && (
+                      <View style={styles.blurBadge}>
+                        <Text style={styles.blurBadgeText}>🌫 flou</Text>
+                      </View>
+                    )
+                  )}
+                  <Pressable
+                    style={styles.magnifyBadge}
+                    hitSlop={8}
+                    onPress={() =>
+                      openFlatViewer(decideVisiblePhotos, index, 'Garder, plus tard ou poubelle')
+                    }
+                  >
+                    <Text style={styles.magnifyBadgeText}>🔍</Text>
+                  </Pressable>
+                  <View style={styles.statusRow}>
+                    <Pressable
+                      style={[styles.statusButton, status === 'keep' && styles.statusButtonActiveKeep]}
+                      hitSlop={4}
+                      onPress={() => onSetPhotoStatus(photo.uri, 'keep')}
+                    >
+                      <Text style={styles.statusButtonText}>❤️</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.statusButton, status === 'later' && styles.statusButtonActiveLater]}
+                      hitSlop={4}
+                      onPress={() => onSetPhotoStatus(photo.uri, 'later')}
+                    >
+                      <Text style={styles.statusButtonText}>🕐</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.statusButton, status === 'trash' && styles.statusButtonActiveTrash]}
+                      hitSlop={4}
+                      onPress={() => onSetPhotoStatus(photo.uri, 'trash')}
+                    >
+                      <Text style={styles.statusButtonText}>🗑</Text>
+                    </Pressable>
                   </View>
-                );
-              })}
-            </View>
-          </ScrollView>
+                </View>
+              );
+            }}
+          />
         )
       ) : mode === 'later' || mode === 'momentsLater' ? (
         laterPhotos.length === 0 ? (
@@ -1123,92 +1211,96 @@ export default function ResultsScreen({
             )}
           </View>
         ) : (
-          <ScrollView contentContainerStyle={styles.list}>
-            <Text style={styles.instructions}>
-              Les photos que tu as mises de côté pour plus tard. Choisis maintenant : ✅ à garder ou
-              🗑 à la poubelle (♡ pour la mettre en favori).
-            </Text>
-            {nextMode && (
-              <View style={styles.bulkActionsRow}>
-                <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
-                  <Text style={styles.selectAllButtonText}>
-                    ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
-                  </Text>
-                </Pressable>
-              </View>
-            )}
-            <View style={styles.blurGrid}>
-              {laterPhotos.map((photo, index) => {
-                const isSelected = selected.has(photo.uri);
-                const photoIsBlurry = isBlurry(photo);
-                return (
-                  <View key={photo.uri} style={styles.blurGridItem}>
-                    <Image
-                      source={{ uri: photo.uri }}
-                      recyclingKey={photo.uri}
-                      cachePolicy="memory-disk"
-                      style={[
-                        styles.thumb,
-                        photoIsBlurry && !isSelected && styles.thumbBlurry,
-                        isSelected && styles.thumbSelected,
-                      ]}
-                      contentFit="cover"
-                    />
-                    {isSelected ? (
-                      <View style={styles.trashBadge}>
-                        <Text style={styles.trashBadgeText}>🗑</Text>
-                      </View>
-                    ) : (
-                      photoIsBlurry && (
-                        <View style={styles.blurBadge}>
-                          <Text style={styles.blurBadgeText}>🌫 flou</Text>
-                        </View>
-                      )
-                    )}
-                    <Pressable
-                      style={styles.favHeart}
-                      hitSlop={6}
-                      onPress={() => onToggleFavorite(photo.uri)}
-                    >
-                      <Text
-                        style={[
-                          styles.favHeartText,
-                          favoriteUris.has(photo.uri) && styles.favHeartTextOn,
-                        ]}
-                      >
-                        {favoriteUris.has(photo.uri) ? '♥' : '♡'}
+          <PhotoGrid
+            key="laterPhotos"
+            photos={laterPhotos}
+            header={
+              <>
+                <Text style={styles.instructions}>
+                  Les photos que tu as mises de côté pour plus tard. Choisis maintenant : ✅ à garder ou
+                  🗑 à la poubelle (♡ pour la mettre en favori).
+                </Text>
+                {nextMode && (
+                  <View style={styles.bulkActionsRow}>
+                    <Pressable style={styles.selectAllButton} onPress={() => onSwitchMode(nextMode)}>
+                      <Text style={styles.selectAllButtonText}>
+                        ✨ Passer à {SORT_STEPS[nextMode].shortTitle.toLowerCase()}
                       </Text>
                     </Pressable>
-                    <Pressable
-                      style={styles.magnifyBadge}
-                      hitSlop={8}
-                      onPress={() => openFlatViewer(laterPhotos, index, 'À revoir plus tard')}
-                    >
-                      <Text style={styles.magnifyBadgeText}>🔍</Text>
-                    </Pressable>
-                    <View style={styles.statusRow}>
-                      <Pressable
-                        style={styles.statusButton}
-                        hitSlop={4}
-                        onPress={() => onSetPhotoStatus(photo.uri, 'keep')}
-                      >
-                        <Text style={styles.statusButtonText}>✅</Text>
-                      </Pressable>
-                      <Pressable
-                        style={[styles.statusButton, isSelected && styles.statusButtonActiveTrash]}
-                        hitSlop={4}
-                        // Back to "plus tard" (not "undecided", which would
-                        // drop it out of this very list) when un-trashing.
-                        onPress={() => onSetPhotoStatus(photo.uri, isSelected ? 'later' : 'trash')}
-                      >
-                        <Text style={styles.statusButtonText}>🗑</Text>
-                      </Pressable>
-                    </View>
                   </View>
-                );
-              })}
-            </View>
-          </ScrollView>
+                )}
+              </>
+            }
+            renderPhoto={(photo, index) => {
+              const isSelected = selected.has(photo.uri);
+              const photoIsBlurry = isBlurry(photo);
+              return (
+                <View key={photo.uri} style={styles.blurGridItem}>
+                  <Image
+                    source={{ uri: photo.uri }}
+                    recyclingKey={photo.uri}
+                    cachePolicy="memory-disk"
+                    style={[
+                      styles.thumb,
+                      photoIsBlurry && !isSelected && styles.thumbBlurry,
+                      isSelected && styles.thumbSelected,
+                    ]}
+                    contentFit="cover"
+                  />
+                  {isSelected ? (
+                    <View style={styles.trashBadge}>
+                      <Text style={styles.trashBadgeText}>🗑</Text>
+                    </View>
+                  ) : (
+                    photoIsBlurry && (
+                      <View style={styles.blurBadge}>
+                        <Text style={styles.blurBadgeText}>🌫 flou</Text>
+                      </View>
+                    )
+                  )}
+                  <Pressable
+                    style={styles.favHeart}
+                    hitSlop={6}
+                    onPress={() => onToggleFavorite(photo.uri)}
+                  >
+                    <Text
+                      style={[
+                        styles.favHeartText,
+                        favoriteUris.has(photo.uri) && styles.favHeartTextOn,
+                      ]}
+                    >
+                      {favoriteUris.has(photo.uri) ? '♥' : '♡'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.magnifyBadge}
+                    hitSlop={8}
+                    onPress={() => openFlatViewer(laterPhotos, index, 'À revoir plus tard')}
+                  >
+                    <Text style={styles.magnifyBadgeText}>🔍</Text>
+                  </Pressable>
+                  <View style={styles.statusRow}>
+                    <Pressable
+                      style={styles.statusButton}
+                      hitSlop={4}
+                      onPress={() => onSetPhotoStatus(photo.uri, 'keep')}
+                    >
+                      <Text style={styles.statusButtonText}>✅</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[styles.statusButton, isSelected && styles.statusButtonActiveTrash]}
+                      hitSlop={4}
+                      // Back to "plus tard" (not "undecided", which would
+                      // drop it out of this very list) when un-trashing.
+                      onPress={() => onSetPhotoStatus(photo.uri, isSelected ? 'later' : 'trash')}
+                    >
+                      <Text style={styles.statusButtonText}>🗑</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              );
+            }}
+          />
         )
       ) : mode === 'moments' ? (
         groups.length === 0 ? (
@@ -1329,11 +1421,15 @@ export default function ResultsScreen({
               return (
                 <View style={[styles.groupCard, isReviewed && styles.groupCardReviewed]}>
                   <Text style={styles.groupLabel}>
-                    Moment {groupIndex + 1} · {group.photos.length} photo
+                    {group.title || `Moment ${groupIndex + 1}`} · {group.photos.length} photo
                     {group.photos.length > 1 ? 's' : ''}
                     {isReviewed ? ' · vu' : ''}
                   </Text>
                   <View style={styles.groupActionsRow}>
+                    <GroupPill
+                      label={group.title ? 'Renommer' : 'Nommer'}
+                      onPress={() => setEditingTitle({ id: group.id, title: group.title ?? '' })}
+                    />
                     <GroupPill
                       label="▲"
                       disabled={groupIndex === 0}
@@ -1389,8 +1485,14 @@ export default function ResultsScreen({
                         : 'Touche la photo à déplacer.'}
                     </Text>
                   )}
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                    {visiblePhotos.map((photo) => {
+                  <FlatList
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    data={visiblePhotos}
+                    keyExtractor={(p) => p.uri}
+                    initialNumToRender={4}
+                    windowSize={5}
+                    renderItem={({ item: photo }) => {
                       const photoIndex = group.photos.indexOf(photo);
                       const status = photoStatus(photo.uri);
                       const photoIsBlurry = isBlurry(photo);
@@ -1473,6 +1575,7 @@ export default function ResultsScreen({
                               </Pressable>
                             </>
                           )}
+                          {sourceFolders.length > 1 && <FolderLabel photo={photo} />}
                           <View style={styles.statusRow}>
                             <Pressable
                               style={[
@@ -1513,8 +1616,8 @@ export default function ResultsScreen({
                           </View>
                         </View>
                       );
-                    })}
-                    {inReorder && reorderPickedUri && (
+                    }}
+                    ListFooterComponent={inReorder && reorderPickedUri ? (
                       <Pressable
                         style={styles.reorderEndTile}
                         onPress={() => {
@@ -1524,8 +1627,8 @@ export default function ResultsScreen({
                       >
                         <Text style={styles.reorderEndTileText}>à la fin</Text>
                       </Pressable>
-                    )}
-                  </ScrollView>
+                    ) : null}
+                  />
                 </View>
               );
             }}
@@ -1537,78 +1640,80 @@ export default function ResultsScreen({
             <Text style={styles.emptyText}>Il n'y a plus de photo dans ce dossier.</Text>
           </View>
         ) : (
-          <ScrollView contentContainerStyle={styles.list}>
-            <Text style={styles.instructions}>
-              {mode === 'album'
-                ? "Touche les photos que tu veux mettre dans ton album. 🌫 repère celles de qualité moyenne, à éviter pour un album. Touche la loupe pour voir en grand."
-                : 'Chaque photo est marquée si elle semble de qualité moyenne (🌫). Touche celles que tu veux copier ailleurs.'}
-            </Text>
-            {albumUris.size > 0 && (
-              <View style={styles.bulkActionsRow}>
-                <Pressable style={styles.selectAllButton} onPress={() => setShowOnlyAlbum((v) => !v)}>
-                  <Text style={styles.selectAllButtonText}>
-                    {showOnlyAlbum
-                      ? '👁 Voir toutes les photos'
-                      : `👁 Voir seulement la sélection (${albumUris.size})`}
-                  </Text>
-                </Pressable>
-              </View>
-            )}
-            <View style={styles.blurGrid}>
-              {albumGridPhotos.map((photo, index) => {
-                const isAlbumSelected = albumUris.has(photo.uri);
-                const photoIsMediocre = isBlurry(photo);
-                return (
-                  <Pressable
-                    key={photo.uri}
-                    style={styles.blurGridItem}
-                    onPress={() => onToggleAlbum(photo.uri)}
-                  >
-                    <Image
-                      source={{ uri: photo.uri }}
-                      recyclingKey={photo.uri}
-                      cachePolicy="memory-disk"
-                      style={[
-                        styles.thumb,
-                        styles.thumbWithBorderSlot,
-                        isAlbumSelected
-                          ? styles.thumbAlbumSelected
-                          : photoIsMediocre && styles.thumbBlurry,
-                      ]}
-                      contentFit="cover"
-                    />
-                    {isAlbumSelected ? (
-                      <View style={styles.albumBadge}>
-                        <Text style={styles.albumBadgeText}>📁</Text>
-                      </View>
-                    ) : (
-                      photoIsMediocre && (
-                        <View style={styles.blurBadge}>
-                          <Text style={styles.blurBadgeText}>🌫 qualité moyenne</Text>
-                        </View>
-                      )
-                    )}
-                    <Pressable
-                      style={styles.magnifyBadge}
-                      hitSlop={8}
-                      onPress={() =>
-                        openFlatViewer(
-                          albumGridPhotos,
-                          index,
-                          mode === 'album' ? 'Choisir un album' : 'Qualité des photos'
-                        )
-                      }
-                    >
-                      <Text style={styles.magnifyBadgeText}>🔍</Text>
+          <PhotoGrid
+            key={activeFolder ?? '/'}
+            photos={albumGridPhotos}
+            header={
+              <>
+                <Text style={styles.instructions}>
+                  {mode === 'album'
+                    ? 'Touche les photos à copier ou la loupe pour les agrandir. La sélection rassemble tous les dossiers.'
+                    : 'Chaque photo est marquée si elle semble de qualité moyenne (🌫). Touche celles que tu veux copier ailleurs.'}
+                </Text>
+                {albumUris.size > 0 && (
+                  <View style={styles.bulkActionsRow}>
+                    <Pressable style={styles.selectAllButton} onPress={() => { setAlbumFolder(null); setShowOnlyAlbum((v) => !v); }}>
+                      <Text style={styles.selectAllButtonText}>
+                        {showOnlyAlbum
+                          ? '👁 Voir toutes les photos'
+                          : `👁 Voir seulement la sélection (${albumUris.size})`}
+                      </Text>
                     </Pressable>
-                    <Text style={styles.thumbSize} numberOfLines={1}>
-                      net. {Math.round(photo.sharpness)} ({photo.facesFound ? 'visage' : 'photo'})
-                    </Text>
+                  </View>
+                )}
+              </>
+            }
+            renderPhoto={(photo, index) => {
+              const isAlbumSelected = albumUris.has(photo.uri);
+              const photoIsMediocre = isBlurry(photo);
+              return (
+                <Pressable
+                  key={photo.uri}
+                  style={styles.blurGridItem}
+                  onPress={() => onToggleAlbum(photo.uri)}
+                >
+                  <Image
+                    source={{ uri: photo.uri }}
+                    recyclingKey={photo.uri}
+                    cachePolicy="memory-disk"
+                    style={[
+                      styles.thumb,
+                      styles.thumbWithBorderSlot,
+                      isAlbumSelected
+                        ? styles.thumbAlbumSelected
+                        : photoIsMediocre && styles.thumbBlurry,
+                    ]}
+                    contentFit="cover"
+                  />
+                  {isAlbumSelected ? (
+                    <View style={styles.albumBadge}>
+                      <Text style={styles.albumBadgeText}>📁</Text>
+                    </View>
+                  ) : (
+                    photoIsMediocre && (
+                      <View style={styles.blurBadge}>
+                        <Text style={styles.blurBadgeText}>{photo.facesFound ? 'Visage à vérifier' : 'Flou possible'}</Text>
+                      </View>
+                    )
+                  )}
+                  <Pressable
+                    style={styles.magnifyBadge}
+                    hitSlop={8}
+                    onPress={() =>
+                      openFlatViewer(
+                        albumGridPhotos,
+                        index,
+                        mode === 'album' ? 'Choisir un album' : 'Qualité des photos'
+                      )
+                    }
+                  >
+                    <Text style={styles.magnifyBadgeText}>🔍</Text>
                   </Pressable>
-                );
-              })}
-            </View>
-          </ScrollView>
+                  <FolderLabel photo={photo} />
+                </Pressable>
+              );
+            }}
+          />
         )
       ) : groups.length === 0 ? (
         <View style={styles.empty}>
@@ -1667,7 +1772,7 @@ export default function ResultsScreen({
                 {keepMode
                   ? "Touche les photos que tu veux garder : elles reçoivent un cœur. Tout ce qui n'a pas de cœur sera jeté à la validation."
                   : mode === 'duplicates'
-                    ? "Touche une photo pour la sélectionner à jeter, ou la loupe pour la voir en grand. L'étoile repère la meilleure version (souvent la plus lourde) et « < 1 Mo » repère les petites copies de faible qualité. Le curseur du haut règle la ressemblance : commence haut, puis baisse-le pour être moins strict."
+                    ? "★ indique le plus gros fichier. Vérifie le dossier et les détails avec la loupe. Deux prises très proches peuvent aussi se ressembler."
                     : "Touche une photo pour la sélectionner à jeter, ou la loupe pour la voir en grand. L'étoile repère la version qui a l'air la meilleure, et « flou » repère celles qui ont l'air floues."}
               </Text>
 
@@ -1700,11 +1805,12 @@ export default function ResultsScreen({
                     style={styles.selectAllButton}
                     onPress={() =>
                       onSelectExceptBest(
-                        visibleGroups.flatMap((g) => g.photos.slice(1).map((p) => p.uri))
+                        visibleGroups.flatMap((g) => g.photos.slice(1).map((p) => p.uri)),
+                        visibleGroups.map((g) => g.photos[0].uri)
                       )
                     }
                   >
-                    <Text style={styles.selectAllButtonText}>⚡ Sauf la meilleure de chaque groupe</Text>
+                    <Text style={styles.selectAllButtonText}>⚡ Sauf la plus lourde de chaque groupe</Text>
                   </Pressable>
                   {mode === 'duplicates' ? (
                     <Pressable
@@ -1716,12 +1822,13 @@ export default function ResultsScreen({
                               .slice(1)
                               .filter((p) => isLowQualitySize(p))
                               .map((p) => p.uri)
-                          )
+                          ),
+                          visibleGroups.map((g) => g.photos[0].uri)
                         )
                       }
                     >
                       <Text style={styles.selectAllButtonText}>
-                        📉 Les &lt; 1 Mo (sauf la meilleure)
+                        📉 Les &lt; 1 Mo (sauf la plus lourde)
                       </Text>
                     </Pressable>
                   ) : (
@@ -1760,11 +1867,11 @@ export default function ResultsScreen({
                     {mode === 'duplicates' &&
                       (groupIsSameFolder(group) ? (
                         <Text style={styles.sameFolderHint}>
-                          📁 même dossier - tu peux jeter n'importe laquelle
+                          📁 Même dossier · compare les versions
                         </Text>
                       ) : (
                         <Text style={styles.differentFolderHint}>
-                          ⚠️ dossiers différents - vérifie laquelle garder
+                          📁 Dossiers différents · vérifie la provenance
                         </Text>
                       ))}
                   </View>
@@ -1772,9 +1879,9 @@ export default function ResultsScreen({
                     {!keepMode && (
                       <Pressable
                         hitSlop={8}
-                        onPress={() => onSelectExceptBest(group.photos.slice(1).map((p) => p.uri))}
+                        onPress={() => onSelectExceptBest(group.photos.slice(1).map((p) => p.uri), [group.photos[0].uri])}
                       >
-                        <Text style={styles.groupSelectLink}>Sauf la meilleure</Text>
+                        <Text style={styles.groupSelectLink}>Sauf la plus lourde</Text>
                       </Pressable>
                     )}
                     <Pressable hitSlop={8} onPress={() => onMarkGroupReviewed(groupKey(group))}>
@@ -1782,11 +1889,16 @@ export default function ResultsScreen({
                     </Pressable>
                   </View>
                 </View>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                  {(hideUnhearted && groupHasHeart(group)
+                <FlatList
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  data={hideUnhearted && groupHasHeart(group)
                     ? group.photos.filter((p) => kept.has(p.uri))
-                    : group.photos
-                  ).map((photo) => {
+                    : group.photos}
+                  keyExtractor={(p) => p.uri}
+                  initialNumToRender={4}
+                  windowSize={5}
+                  renderItem={({ item: photo }) => {
                     const photoIndex = group.photos.indexOf(photo);
                     const isSelected = selected.has(photo.uri);
                     const photoIsBlurry = isBlurry(photo);
@@ -1853,11 +1965,9 @@ export default function ResultsScreen({
                         {mode === 'duplicates' ? (
                           <>
                             <Text style={[styles.thumbSize, photoIsLow && styles.thumbSizeLow]}>
-                              {formatBytes(photo.sizeBytes)}
+                              {formatBytes(photo.sizeBytes) || 'Poids inconnu'}
                             </Text>
-                            <Text style={styles.thumbFolder} numberOfLines={1}>
-                              📁 {shortFolderName(photo.folderPath)}
-                            </Text>
+                            <FolderLabel photo={photo} />
                           </>
                         ) : (
                           <Text style={styles.thumbSize}>
@@ -1867,8 +1977,8 @@ export default function ResultsScreen({
                         )}
                       </Pressable>
                     );
-                  })}
-                </ScrollView>
+                  }}
+                />
               </View>
             );
           }}
@@ -2023,11 +2133,15 @@ export default function ResultsScreen({
             onToggleSelect={onToggleSelect}
             onClose={() => setViewerGroupIndex(null)}
             showGroupControls
-            groupLabel={`${mode === 'moments' ? 'Moment' : 'Groupe'} ${viewerGroupIndex + 1} / ${visibleGroups.length}`}
-            starReason={bestPhotoReason(viewerGroup)}
+            groupLabel={viewerGroup.title || `${mode === 'moments' ? 'Moment' : 'Groupe'} ${viewerGroupIndex + 1} / ${visibleGroups.length}`}
+            starReason={mode === 'moments' ? '' : bestPhotoReason(viewerGroup)}
             blurryUris={blurryUris}
             isGroupReviewed={reviewedGroupKeys.has(groupKey(viewerGroup))}
-            onMarkGroupReviewed={() => onMarkGroupReviewed(groupKey(viewerGroup))}
+            onMarkGroupReviewed={() => {
+              setViewerPhotoIndex(0);
+              if (!showReviewed && viewerGroupIndex === visibleGroups.length - 1) setViewerGroupIndex(null);
+              onMarkGroupReviewed(groupKey(viewerGroup));
+            }}
             hasPrevGroup={viewerGroupIndex > 0}
             hasNextGroup={viewerGroupIndex < visibleGroups.length - 1}
             onPrevGroup={() => goToGroup(viewerGroupIndex - 1)}
@@ -2068,31 +2182,66 @@ export default function ResultsScreen({
             laterUris={laterUris}
             keptUris={keptUris}
             onSetPhotoStatus={
-              !secondaryMode && (mode === 'decide' || mode === 'later' || mode === 'momentsLater')
+              !showSecondaryScreen && (mode === 'decide' || mode === 'later' || mode === 'momentsLater')
                 ? onSetPhotoStatus
                 : undefined
             }
             showLaterOption={mode !== 'later' && mode !== 'momentsLater'}
             albumUris={
-              !secondaryMode && (mode === 'album' || mode === 'quality') ? albumUris : undefined
+              !showSecondaryScreen && (mode === 'album' || mode === 'quality') ? albumUris : undefined
             }
             onToggleAlbum={
-              !secondaryMode && (mode === 'album' || mode === 'quality') ? onToggleAlbum : undefined
+              !showSecondaryScreen && (mode === 'album' || mode === 'quality') ? onToggleAlbum : undefined
             }
-            secondaryActionUris={secondaryMode ? secondaryActionUris : undefined}
-            onToggleSecondaryAction={secondaryMode ? onToggleSecondaryAction : undefined}
+            secondaryActionUris={showSecondaryScreen ? secondaryActionUris : undefined}
+            onToggleSecondaryAction={showSecondaryScreen ? onToggleSecondaryAction : undefined}
             secondaryActionKind={secondaryMode ?? undefined}
             favoriteUris={
-              !secondaryMode && (mode === 'momentsLater' || mode === 'momentsFinal')
+              !showSecondaryScreen && (mode === 'momentsLater' || mode === 'momentsFinal')
                 ? favoriteUris
                 : undefined
             }
             onToggleFavorite={
-              !secondaryMode && (mode === 'momentsLater' || mode === 'momentsFinal')
+              !showSecondaryScreen && (mode === 'momentsLater' || mode === 'momentsFinal')
                 ? onToggleFavorite
                 : undefined
             }
           />
+        )}
+      </Modal>
+
+      <Modal
+        visible={!!editingTitle}
+        animationType="fade"
+        transparent
+        onRequestClose={() => setEditingTitle(null)}
+      >
+        {editingTitle && (
+          <View style={styles.movePickerBackdrop}>
+            <View style={styles.movePickerSheet}>
+              <Text style={styles.movePickerTitle}>Nom du moment</Text>
+              <TextInput
+                autoFocus
+                maxLength={32}
+                value={editingTitle.title}
+                onChangeText={(title) => setEditingTitle({ ...editingTitle, title })}
+                placeholder="Animaux, paysages, portraits…"
+                placeholderTextColor={colors.subtleText}
+                style={styles.momentName}
+              />
+              <View style={styles.bulkActionsRow}>
+                <Pressable style={styles.selectAllButton} onPress={() => setEditingTitle(null)}>
+                  <Text style={styles.selectAllButtonText}>Annuler</Text>
+                </Pressable>
+                <Pressable style={styles.selectAllButton} onPress={() => {
+                  onRenameMoment(editingTitle.id, editingTitle.title);
+                  setEditingTitle(null);
+                }}>
+                  <Text style={styles.selectAllButtonText}>Enregistrer</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
         )}
       </Modal>
 
@@ -2160,9 +2309,10 @@ export default function ResultsScreen({
                     Copier vers un dossier
                   </Text>
                 </Pressable>
-                {groups
+                {movePickerOpen && groups
                   .map((g, i) => ({ g, i }))
                   .filter(({ g }) => !g.photos.some((p) => moveSelection.has(p.uri)))
+                  .sort((a, b) => Number(!!b.g.title) - Number(!!a.g.title))
                   .map(({ g, i }) => {
                   const first = g.photos[0];
                   const label = first?.capturedAt
@@ -2191,7 +2341,7 @@ export default function ResultsScreen({
                         contentFit="cover"
                       />
                       <Text style={styles.movePickerTileLabel} numberOfLines={2}>
-                        Moment {i + 1} · {label} · {g.photos.length} photo
+                        {g.title || `Moment ${i + 1}`} · {label} · {g.photos.length} photo
                         {g.photos.length > 1 ? 's' : ''}
                       </Text>
                     </Pressable>
@@ -2337,7 +2487,7 @@ export default function ResultsScreen({
                     Tout au début
                   </Text>
                 </Pressable>
-                {groups
+                {placeGroupId && groups
                   .filter((g) => g.id !== placeGroupId)
                   .map((g) => {
                     const first = g.photos[0];
@@ -2359,7 +2509,7 @@ export default function ResultsScreen({
                           contentFit="cover"
                         />
                         <Text style={styles.movePickerTileLabel} numberOfLines={2}>
-                          Après le moment {number} · {g.photos.length} photo
+                          Après {g.title || `le moment ${number}`} · {g.photos.length} photo
                           {g.photos.length > 1 ? 's' : ''}
                         </Text>
                       </Pressable>
@@ -2417,6 +2567,7 @@ export default function ResultsScreen({
               style={styles.secondaryMenuItem}
               onPress={() => {
                 setSecondaryMenuOpen(false);
+                onSeedSecondaryAction([]);
                 setSecondaryMode('move');
                 setShowSecondaryScreen(true);
               }}
@@ -2432,6 +2583,7 @@ export default function ResultsScreen({
               style={styles.secondaryMenuItem}
               onPress={() => {
                 setSecondaryMenuOpen(false);
+                onSeedSecondaryAction([]);
                 setSecondaryMode('copy');
                 setShowSecondaryScreen(true);
               }}
@@ -2948,9 +3100,12 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   thumbFolder: {
-    fontSize: 11,
-    color: colors.subtleText,
-    maxWidth: 150,
+    fontSize: 12,
+    color: colors.text,
+    textAlign: 'center',
+    fontWeight: '500',
+    marginTop: 4,
+    maxWidth: THUMB_SIZE,
   },
   // A constant-width, initially-invisible border "slot" for the album grid,
   // so selecting/deselecting only ever changes a color, never the border
@@ -2967,19 +3122,55 @@ const styles = StyleSheet.create({
   thumbAlbumSelected: {
     borderColor: colors.primary,
   },
-  blurGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
+  momentName: {
+    fontSize: 16,
+    color: colors.text,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    marginBottom: 16,
   },
+  sourcePath: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: colors.primary,
+    marginTop: 4,
+  },
+  scanWarning: {
+    fontSize: 13,
+    color: '#985100',
+    fontWeight: '600',
+    marginTop: 5,
+  },
+  folderRow: { marginTop: 8, flexGrow: 0 },
+  folderChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 16,
+    backgroundColor: colors.card,
+    borderColor: colors.border,
+    borderWidth: 1,
+    marginRight: 6,
+  },
+  folderChipOn: { backgroundColor: colors.primary, borderColor: colors.primary },
+  folderLabel: { color: colors.text, fontSize: 13, fontWeight: '600' },
+  folderLabelOn: { color: colors.primaryText },
+  gridContent: {
+    paddingHorizontal: 12,
+    paddingTop: 12,
+    paddingBottom: 120,
+  },
+  gridRow: { justifyContent: 'space-evenly' },
   blurGridItem: {
     width: THUMB_SIZE,
-    marginRight: 10,
+    marginHorizontal: 5,
     marginBottom: 16,
     alignItems: 'center',
   },
   magnifyBadge: {
     position: 'absolute',
-    bottom: 30,
+    top: THUMB_SIZE - 38,
     right: 6,
     width: 30,
     height: 30,

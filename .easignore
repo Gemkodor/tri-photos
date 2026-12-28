@@ -1,0 +1,13 @@
+# Send only the Android app sources and the files required to build them.
+/*
+!/app.json
+!/App.tsx
+!/assets/
+!/eas.json
+!/index.ts
+!/LICENSE
+!/package.json
+!/package-lock.json
+!/plugins/
+!/src/
+!/tsconfig.json

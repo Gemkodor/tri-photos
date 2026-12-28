@@ -1,11 +1,14 @@
+import { File, FileMode } from 'expo-file-system';
+import { Image } from 'expo-image';
 import * as FileSystem from 'expo-file-system/legacy';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { FACE_DETECT_SIZE, type HashWorkerHandle } from '../components/HashWorker';
 import type { ImageFile } from './imageFiles';
-import { extractTimestampFromName } from './photoTimestamp';
+import { extractJpegTimestamp, extractTimestampFromName } from './photoTimestamp';
 import {
   computeHashBits,
-  computeSharpnessInRegion,
+  brightnessSignature,
+  measureSharpness,
   decodePngToGrayscale,
   downsampleGrayscale,
 } from './pixelAnalysis';
@@ -30,136 +33,153 @@ export type HashedPhoto = {
   sharpness: number;
   /** True when sharpness was measured on a detected face rather than the whole photo. */
   facesFound: boolean;
-  /** Best-effort "when taken" guess (epoch ms) parsed from the file name, or null - see photoTimestamp.ts. */
+  /** Camera time or a best-effort estimate from the name, in epoch ms. */
   capturedAt: number | null;
   /** Coarse colour histogram (see pixelAnalysis.ts) - lets similar-looking photos with different framing be grouped. Missing on analyses from before it existed. */
   colorSig?: string;
+  brightnessSig?: string;
+  modifiedAt?: number;
+  faceCount?: number;
+  faceCheckSkipped?: boolean;
 };
-
-const TEMP_DIR = (FileSystem.cacheDirectory ?? '') + 'tri-photos-tmp/';
-
-async function ensureTempDir() {
-  const info = await FileSystem.getInfoAsync(TEMP_DIR);
-  if (!info.exists) {
-    await FileSystem.makeDirectoryAsync(TEMP_DIR, { intermediates: true });
-  }
-}
 
 export type HashPhotoResult = { photo: HashedPhoto | null; error: string | null };
 
-function describeError(e: unknown): string {
-  if (e instanceof Error) return e.message;
-  return String(e);
+export function albumPhoto(file: ImageFile): HashedPhoto {
+  return {
+    ...file, sizeBytes: null, width: null, height: null,
+    hash: '', sharpness: 0, facesFound: false,
+    capturedAt: extractTimestampFromName(file.name),
+  };
 }
 
-/**
- * Copies a SAF photo locally, computes its dHash/sharpness (plain JS, see
- * pixelAnalysis.ts) and, when needed, its face region (the `worker`, still
- * WebView-based - see HashWorker.tsx), then cleans up the local temp copy -
- * regardless of any photo's file being huge, only a small resized render
- * ever gets decoded.
- *
- * Returns the failure reason alongside a null photo (rather than silently
- * swallowing it) so a total analysis failure can show *why* instead of just
- * "0 photos" with no way to tell what actually went wrong.
- */
-export async function hashPhoto(
-  photo: ImageFile,
-  worker: HashWorkerHandle,
-  options?: { needSharpness?: boolean }
-): Promise<HashPhotoResult> {
-  const needSharpness = options?.needSharpness ?? true;
-  await ensureTempDir();
-  const localUri = `${TEMP_DIR}${Date.now()}_${Math.random().toString(36).slice(2)}`;
-
+// Read the granted document directly. Size alone is not a cache key (an
+// edited file can still have exactly the same length).
+function metadata(uri: string) {
   try {
-    try {
-      await FileSystem.copyAsync({ from: photo.uri, to: localUri });
-    } catch (e) {
-      return { photo: null, error: `copie du fichier : ${describeError(e)}` };
+    const info = new File(uri).info();
+    if (info.exists && info.size && info.size > 0) {
+      return { sizeBytes: info.size, modifiedAt: info.modificationTime || undefined };
     }
+  } catch {
+    // Older document providers can lack metadata.
+  }
+  return null;
+}
 
-    let sizeBytes: number | null = null;
+function cameraTime(photo: ImageFile): number | null {
+  if (!/\.jpe?g$/i.test(photo.name)) return null;
+  try {
+    const handle = new File(photo.uri).open(FileMode.ReadOnly);
     try {
-      const info = await FileSystem.getInfoAsync(localUri);
-      sizeBytes = info.exists ? (info.size ?? null) : null;
-    } catch {
-      sizeBytes = null;
+      return extractJpegTimestamp(handle.readBytes(64 * 1024));
+    } finally {
+      handle.close();
     }
+  } catch {
+    return null;
+  }
+}
 
-    let width: number | null = null;
-    let height: number | null = null;
-    // Skipped for the duplicates-only pass - purely informational, not
-    // needed to compare photos, and the fastest possible check skips
-    // whatever it can.
-    if (needSharpness) {
-      try {
-        const original = await ImageManipulator.manipulate(localUri).renderAsync();
+async function renderPreview(uri: string, needSharpness: boolean, scaled = true) {
+  // On Android a full camera image can occupy tens of MB when decoded.
+  // Request a bounded decode for the broad, multi-folder pass. For moments,
+  // reuse one context to get both original dimensions and the face preview.
+  const small = !needSharpness && scaled
+    ? await Image.loadAsync(uri, { maxWidth: 384, maxHeight: 384 })
+    : null;
+  try {
+    const context = ImageManipulator.manipulate(small ?? uri);
+    try {
+      let width: number | null = null;
+      let height: number | null = null;
+      if (needSharpness) {
+        const original = await context.renderAsync();
         width = original.width;
         height = original.height;
-      } catch {
-        // Keep width/height as null - not critical, just informational.
+        original.release();
       }
+      const size = width && height
+        ? (width > height ? { width: FACE_DETECT_SIZE } : { height: FACE_DETECT_SIZE })
+        : { width: HASH_GRID_WIDTH * 6, height: HASH_GRID_HEIGHT * 6 };
+      const rendered = await context.resize(size).renderAsync();
+      try {
+        const saved = await rendered.saveAsync({ format: SaveFormat.PNG, base64: true });
+        try {
+          if (!saved.base64) throw new Error('Miniature indisponible');
+          return { base64: saved.base64, width, height };
+        } finally {
+          // saveAsync creates a cache file even with base64 enabled.
+          await FileSystem.deleteAsync(saved.uri, { idempotent: true }).catch(() => {});
+        }
+      } finally {
+        rendered.release();
+      }
+    } finally {
+      context.release();
     }
+  } finally {
+    small?.release();
+  }
+}
 
-    // The duplicates-only pass resizes straight to the final 17x16 hash
-    // grid - a native resize (expo-image-manipulator), not a WebView, so
-    // this is as fast a path as there is. When sharpness is needed too, a
-    // single bigger 220x220 render is decoded once and reused both for the
-    // hash (downsampled in plain JS below) and for measuring blur - real
-    // detail would get smoothed away by resizing straight to 17x16 first.
-    let metrics: { hash: string; sharpness: number; facesFound: boolean; colorSig?: string };
+export async function hashPhoto(
+  photo: ImageFile,
+  worker: HashWorkerHandle | null,
+  cached?: HashedPhoto
+): Promise<HashPhotoResult> {
+  const info = metadata(photo.uri);
+  if (!worker && info?.modifiedAt && cached?.uri === photo.uri && cached.modifiedAt === info.modifiedAt &&
+      cached.sizeBytes === info.sizeBytes && cached.brightnessSig) {
+    return { photo: cached, error: null };
+  }
+
+  let sizeBytes = info?.sizeBytes ?? null;
+  try {
+    let preview;
     try {
-      if (!needSharpness) {
-        const rendered = await ImageManipulator.manipulate(localUri)
-          .resize({ width: HASH_GRID_WIDTH, height: HASH_GRID_HEIGHT })
-          .renderAsync();
-        const saved = await rendered.saveAsync({ format: SaveFormat.PNG, base64: true });
-        if (!saved.base64) return { photo: null, error: 'redimensionnement : pas de résultat' };
-        const decoded = decodePngToGrayscale(saved.base64);
-        metrics = { hash: computeHashBits(decoded.gray), sharpness: 0, facesFound: false };
-      } else {
-        const rendered = await ImageManipulator.manipulate(localUri)
-          .resize({ width: FACE_DETECT_SIZE, height: FACE_DETECT_SIZE })
-          .renderAsync();
-        const saved = await rendered.saveAsync({ format: SaveFormat.PNG, base64: true });
-        if (!saved.base64) return { photo: null, error: 'redimensionnement : pas de résultat' };
-        const decoded = decodePngToGrayscale(saved.base64);
-        const hashGray = downsampleGrayscale(decoded, HASH_GRID_WIDTH, HASH_GRID_HEIGHT);
-        const hash = computeHashBits(hashGray);
-
-        // Never rejects/hangs (see HashWorker.detectFace) - a photo processed
-        // while the app is backgrounded just falls back to whole-image
-        // sharpness below, same as a photo with no detectable face.
-        const faceRegion = await worker.detectFace(saved.base64);
-        const sharpness = faceRegion
-          ? computeSharpnessInRegion(decoded, faceRegion.x, faceRegion.y, faceRegion.w, faceRegion.h)
-          : computeSharpnessInRegion(decoded, 0, 0, decoded.width, decoded.height);
-        metrics = { hash, sharpness, facesFound: !!faceRegion, colorSig: decoded.colorSig };
+      // The image loader can keep a decoded bitmap for a URL. An existing
+      // stale record means the document may have changed at the same URI.
+      preview = await renderPreview(photo.uri, !!worker, !cached);
+    } catch {
+      // Some providers and animated formats cannot be decoded as a shared
+      // image. Retry through the original file-based path only for those.
+      if (!FileSystem.cacheDirectory) throw new Error('Stockage temporaire indisponible');
+      const local = FileSystem.cacheDirectory + 'tri-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      try {
+        await FileSystem.copyAsync({ from: photo.uri, to: local });
+        const localInfo = await FileSystem.getInfoAsync(local);
+        if (localInfo.exists) sizeBytes = localInfo.size;
+        preview = await renderPreview(local, !!worker, false);
+      } finally {
+        await FileSystem.deleteAsync(local, { idempotent: true }).catch(() => {});
       }
-    } catch (e) {
-      return { photo: null, error: `analyse visuelle : ${describeError(e)}` };
     }
-
+    if (!sizeBytes) {
+      const fallback = await FileSystem.getInfoAsync(photo.uri).catch(() => null);
+      if (fallback?.exists) sizeBytes = fallback.size || null;
+    }
+    const { base64, width, height } = preview;
+    const faces = worker?.detectFace(base64);
+    const decoded = decodePngToGrayscale(base64);
+    const hash = computeHashBits(downsampleGrayscale(decoded, HASH_GRID_WIDTH, HASH_GRID_HEIGHT));
+    const file = albumPhoto(photo);
+    if (worker) file.capturedAt = cameraTime(photo) ?? file.capturedAt;
+    const regions = await faces;
+    const metrics = worker ? measureSharpness(decoded, regions ?? []) : null;
     return {
       photo: {
-        uri: photo.uri,
-        name: photo.name,
-        folderPath: photo.folderPath,
-        sizeBytes,
-        width,
-        height,
-        hash: metrics.hash,
-        sharpness: metrics.sharpness,
-        facesFound: metrics.facesFound,
-        colorSig: metrics.colorSig,
-        capturedAt: extractTimestampFromName(photo.name),
+        ...file,
+        width, height, sizeBytes, hash,
+        modifiedAt: info?.modifiedAt,
+        colorSig: decoded.colorSig,
+        brightnessSig: worker ? undefined : brightnessSignature(decoded),
+        faceCheckSkipped: worker && !regions ? true : undefined,
+        ...metrics,
       },
       error: null,
     };
   } catch (e) {
-    return { photo: null, error: describeError(e) };
-  } finally {
-    await FileSystem.deleteAsync(localUri, { idempotent: true });
+    return { photo: null, error: e instanceof Error ? e.message : String(e) };
   }
 }

@@ -6,9 +6,7 @@ import type { HashedPhoto } from './perceptualHash';
  * deeper re-analysis of the same folder, which was confusing. Now the only
  * way from one to the other is back through the home screen.
  *
- * Part "duplicates" is a single, deliberately minimal, fast pass that just
- * catches exact duplicates (fixed at 100% - no wiggle room, no face
- * detection) - useful on a big folder with lots of subfolders. Part
+ * Part "duplicates" compares copies across folders without face detection. Part
  * "sorting" is a second, deeper pass: "similar" groups photos from the same
  * shooting session (burst shots) and marks the blurry ones within each
  * group so both jobs happen at once, "blurry" is next with just the blurry
@@ -41,7 +39,7 @@ export type SortMode =
   | 'momentsFinal'
   | 'album'
   | 'quality';
-export type SortPart = 'duplicates' | 'sorting' | 'moments' | 'quality';
+export type SortPart = 'duplicates' | 'sorting' | 'moments' | 'quality' | 'album';
 
 export const SORT_STEP_ORDER: SortMode[] = [
   'duplicates',
@@ -56,11 +54,10 @@ export const SORT_STEP_ORDER: SortMode[] = [
   'album',
   'quality',
 ];
-// Only these two are offered on the home screen now - the older "sorting"
-// and "quality" parts are no longer reachable from there.
-export const SORT_PART_ORDER: SortPart[] = ['duplicates', 'moments'];
+export const SORT_PART_ORDER: SortPart[] = ['duplicates', 'moments', 'album'];
 
 export function partOf(mode: SortMode): SortPart {
+  if (mode === 'album') return 'album';
   if (mode === 'duplicates') return 'duplicates';
   if (mode === 'moments' || mode === 'momentsLater' || mode === 'momentsFinal') return 'moments';
   if (mode === 'quality') return 'quality';
@@ -125,7 +122,7 @@ export const SORT_PARTS: Record<
   duplicates: {
     title: 'Recherche de doublons',
     description:
-      "Repère les photos identiques ou qui se ressemblent, même dans plusieurs dossiers et même sur des milliers de photos (sans analyse de flou pour rester rapide). Tu règles la ressemblance avec un curseur, en commençant haut. Les photos de moins de 1 Mo sont bien repérées.",
+      "Compare plusieurs mois à la fois, y compris les copies réduites. Vérifie le poids et le dossier de chaque version avant de choisir.",
     entryMode: 'duplicates',
   },
   sorting: {
@@ -137,8 +134,13 @@ export const SORT_PARTS: Record<
   moments: {
     title: 'Tri par moments',
     description:
-      "Regroupe toutes les photos par moment (quand elles ont été prises). Tu peux réorganiser les moments et les photos, regrouper côte à côte les photos qui se ressemblent dans un moment, déplacer/copier vers d'autres dossiers, puis choisir tes favorites pour un album.",
+      "Compare les photos d’une série, vérifie les visages et déplace les photos mal classées. Tu peux réorganiser chaque moment.",
     entryMode: 'moments',
+  },
+  album: {
+    title: 'Préparer un album',
+    description: 'Ouvre directement un mois déjà trié. Choisis les photos à copier dans ton album sans déplacer les originaux.',
+    entryMode: 'album',
   },
   quality: {
     title: 'Qualité des photos',
@@ -153,7 +155,7 @@ export const SORT_STEPS: Record<
   { title: string; shortTitle: string; description: string; defaultThreshold: number }
 > = {
   duplicates: {
-    title: 'Doublons exacts',
+    title: 'Doublons possibles',
     shortTitle: 'Doublons',
     description:
       'Repère les copies quasi parfaitement identiques de la même photo, pour un premier grand ménage rapide.',
@@ -249,7 +251,7 @@ export function nextSortMode(mode: SortMode): SortMode | null {
 export function similarityDescription(threshold: number): string {
   const percent = thresholdToPercent(threshold);
   if (percent >= 97) {
-    return 'Doublons stricts : exactement la même photo, même si le fichier a changé.';
+    return 'Photos visuellement très proches. Vérifie les détails avant de choisir.';
   }
   if (percent >= 90) {
     return 'Repère aussi les photos redimensionnées ou compressées différemment.';
@@ -267,7 +269,7 @@ function popcount32(n: number): number {
   n = n - ((n >> 1) & 0x55555555);
   n = (n & 0x33333333) + ((n >> 2) & 0x33333333);
   n = (n + (n >> 4)) & 0x0f0f0f0f;
-  return (n * 0x01010101) >> 24;
+  return Math.imul(n, 0x01010101) >>> 24;
 }
 
 /** Packs a HASH_BITS-char '0'/'1' string into uint32 words (32 bits each) for fast comparison. */
@@ -297,6 +299,27 @@ export function hammingDistance(a: number[], b: number[], limit: number = Infini
 
 export type ClosestPair = { a: HashedPhoto; b: HashedPhoto; distance: number };
 
+// Only use this second comparison for the copies pass. The slider can
+// still be tightened to demand a pure shape match. Flat frames carry too
+// little information to link by brightness alone.
+function unpackBrightness(photo: HashedPhoto): Uint8Array | null {
+  const sig = photo.brightnessSig;
+  if (!sig || sig.length !== 128) return null;
+  const grid = new Uint8Array(64);
+  for (let i = 0; i < grid.length; i++) grid[i] = parseInt(sig.slice(2 * i, 2 * i + 2), 16);
+  return Math.max(...grid) - Math.min(...grid) >= 48 ? grid : null;
+}
+
+function sameBrightness(a: Uint8Array, b: Uint8Array, limit: number): boolean {
+  let error = 0;
+  for (let i = 0; i < 64; i++) {
+    const diff = a[i] - b[i];
+    error += diff * diff;
+    if (error > limit) return false;
+  }
+  return true;
+}
+
 /**
  * Finds the two photos in the whole set whose hashes are the closest match,
  * regardless of any threshold. Used to show "how close is close" when no
@@ -320,6 +343,7 @@ export function findClosestPair(photos: HashedPhoto[]): ClosestPair | null {
 
 export type DuplicateGroup = {
   id: string;
+  title?: string;
   photos: HashedPhoto[];
 };
 
@@ -416,10 +440,19 @@ export function groupDuplicates(
 ): DuplicateGroup[] {
   const packed = photos.map((p) => packHash(p.hash));
   const uf = new UnionFind(photos.length);
+  const brightness = maxTimeGapMs === undefined && threshold >= percentToThreshold(95)
+    ? photos.map(unpackBrightness)
+    : null;
+  const limit = 64 * Math.min(4, threshold / 6) ** 2;
 
   for (let i = 0; i < photos.length; i++) {
     for (let j = i + 1; j < photos.length; j++) {
-      if (hammingDistance(packed[i], packed[j], threshold) > threshold) continue;
+      if (hammingDistance(packed[i], packed[j], threshold) > threshold) {
+        const a = brightness?.[i];
+        const b = brightness?.[j];
+        if (!a || !b || !sameBrightness(a, b, limit)) continue;
+        if ((colorSimilarity(photos[i], photos[j]) ?? 0) < 0.94) continue;
+      }
       if (maxTimeGapMs !== undefined) {
         const ta = photos[i].capturedAt;
         const tb = photos[j].capturedAt;
@@ -443,7 +476,11 @@ export function groupDuplicates(
   const groups: DuplicateGroup[] = [];
   for (const [root, group] of buckets) {
     if (group.length < 2) continue;
-    group.sort(bestPhotoFirst);
+    if (maxTimeGapMs === undefined) {
+      group.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+    } else {
+      group.sort(bestPhotoFirst);
+    }
     groups.push({ id: `group-${root}`, photos: group });
   }
   return groups;
@@ -499,20 +536,30 @@ export function groupByMoments(photos: HashedPhoto[], maxGapMs: number): Duplica
   return groups;
 }
 
+// A scan's photo records are immutable. Decode and normalize the histogram
+// once per photo, including when previewing several slider positions.
+const normalizedColors = new WeakMap<HashedPhoto, Float64Array>();
+
+function colorVector(photo: HashedPhoto): Float64Array | null {
+  if (!photo.colorSig) return null;
+  const cached = normalizedColors.get(photo);
+  if (cached) return cached;
+  const values = Float64Array.from(photo.colorSig, (c) => parseInt(c, 16));
+  const norm = Math.sqrt(values.reduce((sum, value) => sum + value * value, 0));
+  if (!norm) return null;
+  for (let i = 0; i < values.length; i++) values[i] /= norm;
+  normalizedColors.set(photo, values);
+  return values;
+}
+
 /** Cosine similarity (0-1) of two photos' colour signatures, or null if either lacks one. */
 export function colorSimilarity(a: HashedPhoto, b: HashedPhoto): number | null {
-  if (!a.colorSig || !b.colorSig) return null;
+  const x = colorVector(a);
+  const y = colorVector(b);
+  if (!x || !y || x.length !== y.length) return null;
   let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.colorSig.length; i++) {
-    const x = parseInt(a.colorSig[i], 16);
-    const y = parseInt(b.colorSig[i], 16);
-    dot += x * y;
-    na += x * x;
-    nb += y * y;
-  }
-  return na === 0 || nb === 0 ? null : dot / Math.sqrt(na * nb);
+  for (let i = 0; i < x.length; i++) dot += x[i] * y[i];
+  return Math.min(1, dot);
 }
 
 /**
@@ -665,11 +712,21 @@ function bestPhotoFirst(a: HashedPhoto, b: HashedPhoto): number {
  */
 const BLUR_FLAG_RATIO = 1.3;
 
+const groupSharpness = new WeakMap<DuplicateGroup, SharpnessBaseline>();
+
 export function isBlurryInGroup(photo: HashedPhoto, group: DuplicateGroup): boolean {
-  const comparable = group.photos.filter((p) => sameMeasurement(p, photo));
-  const groupBestSharpness = Math.max(0, ...comparable.map((p) => p.sharpness || 0));
+  let best = groupSharpness.get(group);
+  if (!best) {
+    best = { whole: 0, face: 0 };
+    for (const p of group.photos) {
+      const key = p.facesFound ? 'face' : 'whole';
+      best[key] = Math.max(best[key], p.sharpness || 0);
+    }
+    groupSharpness.set(group, best);
+  }
+  const groupBestSharpness = photo.facesFound ? best.face : best.whole;
   const photoSharpness = photo.sharpness || 0;
-  if (groupBestSharpness <= 0 || photoSharpness <= 0) return false;
+  if (groupBestSharpness <= 0) return false;
   return groupBestSharpness / photoSharpness >= BLUR_FLAG_RATIO;
 }
 
@@ -708,11 +765,8 @@ export function computeSharpnessBaseline(photos: HashedPhoto[]): SharpnessBaseli
  * softer than the scan's typical sharpness for its own measurement type
  * (catches a lone blurry photo with nothing similar to compare it against).
  *
- * Never flags the group's own star (its photos[0], the one the app itself
- * is suggesting to keep) - "this is the best one, also it's blurry" is a
- * contradiction that only undermines the recommendation (confirmed by
- * Flavie: a starred photo was being flagged blurry while sitting right next
- * to a photo that looked blurrier to her but wasn't flagged at all).
+ * A moment can be rearranged by hand, so first position means nothing
+ * about sharpness, including for a moment that contains a single photo.
  */
 export function isBlurryPhoto(
   photo: HashedPhoto,
@@ -720,8 +774,7 @@ export function isBlurryPhoto(
   sharpnessBaseline: SharpnessBaseline
 ): boolean {
   const photoSharpness = photo.sharpness || 0;
-  if (photoSharpness <= 0) return false;
-  if (group && group.photos[0] === photo) return false;
+  if (photoSharpness <= 0 && !photo.facesFound) return false;
   if (group && isBlurryInGroup(photo, group)) return true;
   const baseline = photo.facesFound ? sharpnessBaseline.face : sharpnessBaseline.whole;
   if (baseline > 0 && photoSharpness < baseline * BLUR_BASELINE_RATIO) {
@@ -733,6 +786,11 @@ export function isBlurryPhoto(
 /** Explains, for display, why the first photo in a group got the star. */
 export function bestPhotoReason(group: DuplicateGroup): string {
   const [best, ...rest] = group.photos;
+  if (!best.sizeBytes) return 'Poids inconnu. Vérifie chaque version.';
+  if (rest.some((p) => p.sizeBytes === best.sizeBytes)) {
+    return 'Plusieurs versions ont le même poids. Vérifie le dossier.';
+  }
+  if (rest.some((p) => !p.sizeBytes)) return 'Plus lourd parmi les fichiers de poids connu.';
   const comparableRest = rest.filter((p) => sameMeasurement(p, best));
   const runnerUpSharpness = Math.max(0, ...comparableRest.map((p) => p.sharpness || 0));
   const bestSharpness = best.sharpness || 0;
@@ -741,5 +799,5 @@ export function bestPhotoReason(group: DuplicateGroup): string {
       ? "Suggérée : les visages sont plus nets sur cette version, les autres semblent flous."
       : "Suggérée : c'est la version la plus nette de ce groupe, les autres semblent floues.";
   }
-  return "Suggérée : c'est le fichier le plus lourd du groupe, souvent signe de meilleure qualité.";
+  return 'Fichier le plus lourd du groupe.';
 }

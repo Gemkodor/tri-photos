@@ -62,7 +62,7 @@ export default function SubfolderPickerScreen({ subfolders, onConfirm, onCancel 
               <View style={[styles.checkbox, isChecked && styles.checkboxOn]}>
                 {isChecked && <Text style={styles.checkboxText}>✓</Text>}
               </View>
-              <Text style={styles.rowText} numberOfLines={1}>
+              <Text style={styles.rowText} numberOfLines={2}>
                 📁 {item.name}
               </Text>
             </Pressable>

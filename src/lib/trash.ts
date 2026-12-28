@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { File } from 'expo-file-system';
 import * as FileSystem from 'expo-file-system/legacy';
+import { copyToFolder, getOrCreateNamedFolder, verifyCopy } from './photoTransfer';
 import { StorageAccessFramework } from 'expo-file-system/legacy';
 
 const CORBEILLE_DIR = `${FileSystem.documentDirectory ?? ''}corbeille/`;
@@ -16,6 +18,7 @@ export type TrashEntry = {
   /** Folder the photo lived in before being jeté, e.g. "Pictures/Vacances" - used to restore it to the same place. */
   folderPath: string;
   movedAt: number;
+  rootUri?: string;
 };
 
 async function readManifest(): Promise<TrashEntry[]> {
@@ -48,79 +51,39 @@ export async function moveToTrash(photo: {
   uri: string;
   name: string;
   folderPath: string;
+  rootUri?: string;
 }): Promise<TrashEntry> {
   const id = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const localUri = `${CORBEILLE_DIR}${id}_${photo.name}`;
-
-  await StorageAccessFramework.moveAsync({ from: photo.uri, to: localUri });
+  const localUri = CORBEILLE_DIR + id + '.' + photo.name.split('.').pop();
+  await FileSystem.makeDirectoryAsync(CORBEILLE_DIR, { intermediates: true });
+  await FileSystem.copyAsync({ from: photo.uri, to: localUri });
+  verifyCopy(photo.uri, localUri);
 
   const entry: TrashEntry = {
     id,
     uri: localUri,
     originalName: photo.name,
+    rootUri: photo.rootUri,
     folderPath: photo.folderPath,
     movedAt: Date.now(),
   };
   const entries = await readManifest();
   entries.push(entry);
+  // A full disk or failed manifest write must leave the visible source
+  // intact. If removal fails there may be two copies, never zero.
   await writeManifest(entries);
+  new File(photo.uri).delete();
   return entry;
 }
 
-const MIME_TYPES: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  heic: 'image/heic',
-  heif: 'image/heif',
-  bmp: 'image/bmp',
-  gif: 'image/gif',
-};
-
-function splitNameAndExtension(name: string): { base: string; extension: string; mime: string } {
-  const dot = name.lastIndexOf('.');
-  if (dot === -1) return { base: name, extension: '', mime: 'application/octet-stream' };
-  const extension = name.slice(dot + 1).toLowerCase();
-  return {
-    base: name.slice(0, dot),
-    extension,
-    mime: MIME_TYPES[extension] ?? 'application/octet-stream',
-  };
-}
-
-/**
- * Extracts a display name from a SAF document URI - same logic as
- * imageFiles.ts, duplicated locally to avoid a circular import (imageFiles.ts
- * already imports SET_ASIDE_FOLDER_NAME from this file).
- */
-function getEntryDisplayName(uri: string): string {
-  try {
-    const decoded = decodeURIComponent(uri);
-    const lastSegment = decoded.split('/').pop() ?? decoded;
-    const afterColon = lastSegment.includes(':')
-      ? lastSegment.slice(lastSegment.lastIndexOf(':') + 1)
-      : lastSegment;
-    return afterColon.split('/').pop() ?? afterColon;
-  } catch {
-    return uri;
-  }
-}
-
-/** Finds a direct child folder of `parentUri` named `name`, creating it if it doesn't exist yet. */
-async function getOrCreateChildFolder(parentUri: string, name: string): Promise<string> {
-  const entries = await StorageAccessFramework.readDirectoryAsync(parentUri);
-  for (const entryUri of entries) {
-    if (getEntryDisplayName(entryUri) !== name) continue;
-    try {
-      // Confirm it's a folder (and not a file that happens to share the name) by listing it.
-      await StorageAccessFramework.readDirectoryAsync(entryUri);
-      return entryUri;
-    } catch {
-      // Same-named file, not a folder - keep looking / fall through to create below.
-    }
-  }
-  return StorageAccessFramework.makeDirectoryAsync(parentUri, name);
+// folderPath includes the full storage path, but the SAF grant already
+// points at the selected root. Avoid Pictures/May/Pictures/May on restore.
+export function relativeFolderPath(rootUri: string, path: string): string {
+  const encoded = rootUri.split('/document/').pop()!.split('/tree/').pop()!;
+  const root = decodeURIComponent(encoded).replace(/^[^:]*:/, '').replace(/\/+$/, '');
+  if (root === path) return '';
+  if (root && path.startsWith(root + '/')) return path.slice(root.length + 1);
+  return path;
 }
 
 /**
@@ -129,10 +92,11 @@ async function getOrCreateChildFolder(parentUri: string, name: string): Promise<
  * can land back in the same sub-folder it was jeté from.
  */
 async function getOrCreateSubfolder(rootUri: string, folderPath: string): Promise<string> {
+  folderPath = relativeFolderPath(rootUri, folderPath);
   if (!folderPath) return rootUri;
   let currentUri = rootUri;
   for (const segment of folderPath.split('/').filter(Boolean)) {
-    currentUri = await getOrCreateChildFolder(currentUri, segment);
+    currentUri = await getOrCreateNamedFolder(currentUri, segment);
   }
   return currentUri;
 }
@@ -153,7 +117,7 @@ async function getSetAsideFolderUri(rootUri: string): Promise<string> {
       // The cached folder no longer exists (e.g. deleted by the user) - recreate it below.
     }
   }
-  const created = await StorageAccessFramework.makeDirectoryAsync(rootUri, SET_ASIDE_FOLDER_NAME);
+  const created = await getOrCreateNamedFolder(rootUri, SET_ASIDE_FOLDER_NAME);
   await AsyncStorage.setItem(cacheKey, created);
   return created;
 }
@@ -171,10 +135,7 @@ async function relocateEntryToFolder(entry: TrashEntry, folderUri: string): Prom
   if (!info.exists) {
     throw new MissingSourceError();
   }
-  const { base, mime } = splitNameAndExtension(entry.originalName);
-  const newFileUri = await StorageAccessFramework.createFileAsync(folderUri, base, mime);
-  const content = await FileSystem.readAsStringAsync(entry.uri, { encoding: 'base64' });
-  await FileSystem.writeAsStringAsync(newFileUri, content, { encoding: 'base64' });
+  await copyToFolder(entry.uri, entry.originalName, folderUri);
   await FileSystem.deleteAsync(entry.uri, { idempotent: true });
 }
 
@@ -230,8 +191,9 @@ export async function moveOneToSetAside(
   entryId: string,
   rootUri: string
 ): Promise<'moved' | 'missing' | 'failed'> {
-  const setAsideFolderUri = await getSetAsideFolderUri(rootUri);
-  const { movedCount, missingCount } = await relocateAll(async () => setAsideFolderUri, entryId);
+  const { movedCount, missingCount } = await relocateAll(
+    (entry) => getSetAsideFolderUri(entry.rootUri ?? rootUri), entryId
+  );
   if (movedCount > 0) return 'moved';
   if (missingCount > 0) return 'missing';
   return 'failed';
@@ -242,8 +204,12 @@ export async function moveAllToSetAside(
   rootUri: string,
   onProgress?: (current: number, total: number) => void
 ): Promise<{ movedCount: number; missingCount: number }> {
-  const setAsideFolderUri = await getSetAsideFolderUri(rootUri);
-  return relocateAll(async () => setAsideFolderUri, undefined, onProgress);
+  const folders = new Map<string, Promise<string>>();
+  return relocateAll((entry) => {
+    const root = entry.rootUri ?? rootUri;
+    if (!folders.has(root)) folders.set(root, getSetAsideFolderUri(root));
+    return folders.get(root)!;
+  }, undefined, onProgress);
 }
 
 /**
@@ -256,7 +222,7 @@ export async function restoreOne(
   rootUri: string
 ): Promise<'moved' | 'missing' | 'failed'> {
   const { movedCount, missingCount } = await relocateAll(
-    (entry) => getOrCreateSubfolder(rootUri, entry.folderPath),
+    (entry) => getOrCreateSubfolder(entry.rootUri ?? rootUri, entry.folderPath),
     entryId
   );
   if (movedCount > 0) return 'moved';
@@ -274,10 +240,11 @@ export async function restoreAll(
 ): Promise<{ movedCount: number; missingCount: number }> {
   const folderCache = new Map<string, Promise<string>>();
   function resolve(entry: TrashEntry): Promise<string> {
-    let cached = folderCache.get(entry.folderPath);
+    const key = JSON.stringify([entry.rootUri ?? rootUri, entry.folderPath]);
+    let cached = folderCache.get(key);
     if (!cached) {
-      cached = getOrCreateSubfolder(rootUri, entry.folderPath);
-      folderCache.set(entry.folderPath, cached);
+      cached = getOrCreateSubfolder(entry.rootUri ?? rootUri, entry.folderPath);
+      folderCache.set(key, cached);
     }
     return cached;
   }
@@ -296,7 +263,7 @@ export function getTrashReminder(entries: TrashEntry[]): string | null {
   if (entries.length < REMINDER_MIN_COUNT) return null;
   const oldestMovedAt = Math.min(...entries.map((e) => e.movedAt));
   if (Date.now() - oldestMovedAt < REMINDER_MIN_AGE_MS) return null;
-  return `${entries.length} photos attendent dans la corbeille depuis plus d'une semaine. Pense à les ranger dans "De côté" pour vraiment libérer de la place sur ton téléphone.`;
+  return `${entries.length} photos attendent dans la corbeille depuis plus d'une semaine. Pense à les ranger dans "De côté" pour pouvoir les vérifier toi-même.`;
 }
 
 const LAST_FOLDER_KEY = 'triPhotos.lastFolderUri.v1';

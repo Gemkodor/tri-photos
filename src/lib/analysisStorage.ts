@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as FileSystem from 'expo-file-system/legacy';
 import type { DuplicateGroup, SortMode } from './duplicateGroups';
 import type { HashedPhoto } from './perceptualHash';
 
@@ -12,19 +13,28 @@ import type { HashedPhoto } from './perceptualHash';
 // an analysis saved before this change isn't lost.
 const ANALYSIS_KEY_V1 = 'triPhotos.lastAnalysis.v1';
 const ANALYSIS_KEY = 'triPhotos.lastAnalysis.v2';
+const SLOT_KEY = 'triPhotos.lastAnalysis.slot';
+const analysisFile = (slot: string) => FileSystem.documentDirectory + 'analysis-' + slot + '.json';
+const duplicateCacheFile = FileSystem.cacheDirectory + 'duplicate-previews-v1.json';
 
 export type SavedAnalysis = {
   folderUri: string;
   similarityThreshold: number;
   hashedPhotos: HashedPhoto[];
   reviewedGroupKeys?: string[];
+  kept?: string[];
+  later?: string[];
+  selected?: string[];
+  album?: string[];
+  favorites?: string[];
+  skipped?: string[];
   mode?: SortMode;
   /** "moments" only: the current grouping, including any hand-edits (moved photos) - unlike every other step's grouping, this one can't be recomputed from scratch without losing those. */
   momentGroups?: DuplicateGroup[];
 };
 
 type StoredAnalysis = Omit<SavedAnalysis, 'momentGroups'> & {
-  momentGroups?: { id: string; uris: string[] }[];
+  momentGroups?: { id: string; title?: string; uris: string[] }[];
 };
 
 function binaryToHex(bits: string): string {
@@ -54,6 +64,7 @@ function rebuild(stored: StoredAnalysis): SavedAnalysis {
   const momentGroups = stored.momentGroups
     ?.map((g) => ({
       id: g.id,
+      title: g.title,
       photos: g.uris.map((uri) => byUri.get(uri)).filter((p): p is HashedPhoto => !!p),
     }))
     .filter((g) => g.photos.length > 0);
@@ -62,6 +73,11 @@ function rebuild(stored: StoredAnalysis): SavedAnalysis {
 
 export async function getSavedAnalysis(): Promise<SavedAnalysis | null> {
   try {
+    const slot = await AsyncStorage.getItem(SLOT_KEY);
+    if (slot === '0' || slot === '1') {
+      const data = await FileSystem.readAsStringAsync(analysisFile(slot));
+      return rebuild(JSON.parse(data) as StoredAnalysis);
+    }
     const raw = await AsyncStorage.getItem(ANALYSIS_KEY);
     if (raw) return rebuild(JSON.parse(raw) as StoredAnalysis);
     const legacy = await AsyncStorage.getItem(ANALYSIS_KEY_V1);
@@ -80,21 +96,20 @@ export async function getSavedAnalysis(): Promise<SavedAnalysis | null> {
 }
 
 export async function saveAnalysis(analysis: SavedAnalysis): Promise<void> {
-  try {
-    const stored: StoredAnalysis = {
-      ...analysis,
-      hashedPhotos: analysis.hashedPhotos.map((p) => ({ ...p, hash: binaryToHex(p.hash) })),
-      momentGroups: analysis.momentGroups?.map((g) => ({
-        id: g.id,
-        uris: g.photos.map((p) => p.uri),
-      })),
-    };
-    await AsyncStorage.setItem(ANALYSIS_KEY, JSON.stringify(stored));
-    // The old, much bigger copy is no longer needed once a v2 exists.
-    await AsyncStorage.removeItem(ANALYSIS_KEY_V1);
-  } catch (error) {
-    console.warn('Sauvegarde de l’analyse impossible', error);
-  }
+  // A single SQLite value can exceed Android's cursor window for a six
+  // month scan. Publish the new file only once the write has completed.
+  const stored: StoredAnalysis = {
+    ...analysis,
+    hashedPhotos: analysis.hashedPhotos.map((p) => ({ ...p, hash: binaryToHex(p.hash) })),
+    momentGroups: analysis.momentGroups?.map((g) => ({
+      id: g.id,
+      title: g.title,
+      uris: g.photos.map((p) => p.uri),
+    })),
+  };
+  const slot = (await AsyncStorage.getItem(SLOT_KEY)) === '0' ? '1' : '0';
+  await FileSystem.writeAsStringAsync(analysisFile(slot), JSON.stringify(stored));
+  await AsyncStorage.setItem(SLOT_KEY, slot);
 }
 
 const FAVORITES_KEY = 'triPhotos.favorites.v1';
@@ -109,10 +124,19 @@ export async function getSavedFavorites(): Promise<string[]> {
   }
 }
 
-export async function saveFavorites(uris: string[]): Promise<void> {
+// Only the last duplicates pass is cached, independently of monthly sorts.
+// The cache contains measurements only, never the pictures themselves.
+export async function readDuplicateCache(): Promise<Map<string, HashedPhoto>> {
   try {
-    await AsyncStorage.setItem(FAVORITES_KEY, JSON.stringify(uris));
-  } catch (error) {
-    console.warn('Sauvegarde des favoris impossible', error);
+    const raw = await FileSystem.readAsStringAsync(duplicateCacheFile);
+    const photos = JSON.parse(raw) as HashedPhoto[];
+    return new Map(photos.map((p) => [p.uri, { ...p, hash: expandHash(p.hash) }]));
+  } catch {
+    return new Map();
   }
+}
+
+export async function saveDuplicateCache(photos: HashedPhoto[]): Promise<void> {
+  const entries = photos.filter((p) => p.modifiedAt).map((p) => ({ ...p, hash: binaryToHex(p.hash) }));
+  await FileSystem.writeAsStringAsync(duplicateCacheFile, JSON.stringify(entries));
 }
