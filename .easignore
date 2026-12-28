@@ -2,12 +2,12 @@
 /*
 !/app.json
 !/App.tsx
-!/assets/
+!/assets
 !/eas.json
 !/index.ts
 !/LICENSE
 !/package.json
 !/package-lock.json
-!/plugins/
-!/src/
+!/plugins
+!/src
 !/tsconfig.json
